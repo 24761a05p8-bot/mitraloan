@@ -298,9 +298,25 @@ async function main() {
     const chainSubmit = await blockchainClient.submitApplication(
       borrower.hardhatAccountIndex,
       appHash,
-      item.loan.requestedAmount
+      item.loan.requestedAmount,
+      item.loan.tenureMonths
     );
     const onChainLoanId = chainSubmit?.onChainLoanId ?? null;
+
+    if (onChainLoanId !== null) {
+      await blockchainClient.recordRiskScore(
+        onChainLoanId,
+        item.risk.creditScore,
+        item.risk.riskTier === 'LOW' ? 0 : item.risk.riskTier === 'MEDIUM' ? 1 : item.risk.riskTier === 'HIGH' ? 2 : 3,
+        computeGenericEventHash({
+          loanId: item.loan.id,
+          pdScore: item.risk.pdScore,
+          creditScore: item.risk.creditScore,
+          riskTier: item.risk.riskTier,
+        }),
+        borrower.hardhatAccountIndex
+      );
+    }
 
     if (onChainLoanId !== null && item.loan.status === 'REPAYING') {
       await blockchainClient.approveLoan(lender.hardhatAccountIndex, onChainLoanId, item.loan.interestAmount);
@@ -404,7 +420,13 @@ async function main() {
   console.log('Seeded 4 demo users (9000000001-9000000004), 3 loan products, and 2 sample loans.');
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+main()
+  .then(() => {
+    blockchainClient.dispose();
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error(err);
+    blockchainClient.dispose();
+    process.exit(1);
+  });

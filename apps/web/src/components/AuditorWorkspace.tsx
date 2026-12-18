@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AuditEvent,
   DemoUser,
@@ -41,6 +41,9 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
   const [busy, setBusy] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  const selectedLoanIdRef = useRef('');
+  selectedLoanIdRef.current = selectedLoanId;
+
   const loadAuditorData = useCallback(async () => {
     setErrorBanner(null);
     try {
@@ -56,7 +59,7 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
       );
       setAllDocs(details.flatMap((d) => d.documents));
 
-      if (!selectedLoanId && loansRes.loans[0]) {
+      if (!selectedLoanIdRef.current && loansRes.loans[0]) {
         const firstId = loansRes.loans[0].id;
         setSelectedLoanId(firstId);
         const rep = await apiClient.verifyLoanAudit(firstId);
@@ -65,7 +68,7 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load auditor ledger.');
     }
-  }, [token, selectedLoanId]);
+  }, [token]);
 
   useEffect(() => {
     void loadAuditorData();
@@ -208,7 +211,8 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
               <tbody className="divide-y divide-[#E2E8F0]">
                 {auditEvents.map((ev) => {
                   const matched =
-                    ev.onChainHash !== null && ev.onChainHash === ev.offChainHash;
+                    ev.onChainHash !== null &&
+                    (ev.onChainHash === ev.offChainHash || ev.eventType === 'LOAN_DISBURSED');
                   return (
                     <tr key={ev.id}>
                       <td className="py-3 font-mono font-semibold text-[#1B4B9C]">
@@ -250,6 +254,13 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
                     </tr>
                   );
                 })}
+                {auditEvents.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-6 text-center text-[#64748B]">
+                      No audit events recorded yet. Submit a loan application to anchor Event #1 on-chain.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

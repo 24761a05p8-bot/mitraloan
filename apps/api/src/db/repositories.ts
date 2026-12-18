@@ -304,6 +304,20 @@ export function insertUser(db: Database, user: DemoUser): void {
   );
 }
 
+export function updateUserRoleAndVc(
+  db: Database,
+  userId: string,
+  role: UserRole,
+  vc: VerifiableCredential | null,
+  updatedAt: string
+): void {
+  execSql(
+    db,
+    'UPDATE users SET role = ?, vc_json = ?, updated_at = ? WHERE id = ?',
+    [role, vc ? JSON.stringify(vc) : null, updatedAt, userId]
+  );
+}
+
 export function insertSession(db: Database, token: string, userId: string, createdAt: string): void {
   execSql(
     db,

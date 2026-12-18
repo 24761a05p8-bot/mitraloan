@@ -10,10 +10,25 @@ import { seedLoanProduct } from '../src/db/repositories.js';
 import { getDb, resetDbForTests } from '../src/db/sqlite.js';
 import { createApp } from '../src/index.js';
 import {
+  getKycProvider,
+  getSmsProvider,
+  isLiveKycEnabled,
+} from '../src/providers/index.js';
+import {
   kycProvider,
   RealPiiBlockedError,
 } from '../src/providers/localAdapters.js';
+import {
+  InvalidPanFormatError,
+  maskPan,
+  OfficialPanKycProvider,
+} from '../src/providers/officialKycProvider.js';
+import { TwilioSmsProvider } from '../src/providers/twilioSmsProvider.js';
 import { computeImmutableApplicationHash } from '../src/services/canonicalHash.js';
+import {
+  normalizeIndianPhoneNumber,
+  setFirebaseTokenVerifierForTests,
+} from '../src/services/firebaseAdmin.js';
 import { DualModeIpfsClient } from '../src/services/ipfsClient.js';
 import {
   issueVerifiableCredential,
@@ -551,6 +566,256 @@ test('Integration: JWT RBAC 403, loan lifecycle, failed tx logging, and IPFS byt
         fs.rmSync(blockFile, { force: true });
       }
     }
+    await srv.close();
+  }
+});
+
+test('Integration: Non-seeded role switch updates SQLite + VC, and Single Active Loan enforces 409 ACTIVE_LOAN_EXISTS', async () => {
+  const srv = await startTestServer();
+  try {
+    // 1. Register non-seeded phone as BORROWER, then switch to LENDER and verify role + VC update
+    const asBorrower = await loginDemoUser(srv.baseUrl, '9833333331', 'BORROWER', 'MultiRole Demo');
+    assert.equal(asBorrower.auth.user.role, 'BORROWER');
+    assert.equal(asBorrower.auth.user.vc.credentialSubject.role, 'BORROWER');
+
+    const switched = await loginDemoUser(srv.baseUrl, '9833333331', 'LENDER', 'MultiRole Demo');
+    assert.equal(switched.auth.isNewUser, false);
+    assert.equal(switched.auth.user.role, 'LENDER');
+    assert.equal(switched.auth.user.vc.credentialSubject.role, 'LENDER');
+
+    // Switch back to BORROWER for loan test
+    const borrowerAuth = (await loginDemoUser(srv.baseUrl, '9833333331', 'BORROWER', 'MultiRole Demo')).auth;
+    const lenderAuth = (await loginDemoUser(srv.baseUrl, '9833333332', 'LENDER', 'Reviewer One')).auth;
+
+    const loanBody = {
+      productId: 'prod_kirana',
+      purpose: 'Inventory restock single-loan rule check',
+      features: {
+        monthlyIncome: 75000,
+        monthlyExpenses: 30000,
+        existingDebtObligations: 4000,
+        requestedAmount: 40000,
+        tenureMonths: 12,
+        businessVintageMonths: 24,
+        avgMonthlyDigitalTxnVolume: 50000,
+        pastOnTimeRepaymentRatio: 0.93,
+      },
+    };
+
+    // First loan succeeds (201, status SCORED)
+    const firstRes = await fetch(`${srv.baseUrl}/api/loans`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerAuth.token}`,
+      },
+      body: JSON.stringify(loanBody),
+    });
+    assert.equal(firstRes.status, 201);
+    const firstData = (await firstRes.json()) as { loan: { id: string } };
+
+    // Second concurrent loan must return 409 ACTIVE_LOAN_EXISTS
+    const secondRes = await fetch(`${srv.baseUrl}/api/loans`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerAuth.token}`,
+      },
+      body: JSON.stringify(loanBody),
+    });
+    assert.equal(secondRes.status, 409);
+    const conflictData = (await secondRes.json()) as { error: string; activeLoanId: string };
+    assert.equal(conflictData.error, 'ACTIVE_LOAN_EXISTS');
+    assert.equal(conflictData.activeLoanId, firstData.loan.id);
+
+    // Once rejected (terminal state), borrower may apply again
+    const rejectRes = await fetch(`${srv.baseUrl}/api/loans/${firstData.loan.id}/decision`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${lenderAuth.token}`,
+      },
+      body: JSON.stringify({ decision: 'REJECT', reason: 'Resetting for re-application' }),
+    });
+    assert.equal(rejectRes.status, 200);
+
+    const retryRes = await fetch(`${srv.baseUrl}/api/loans`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerAuth.token}`,
+      },
+      body: JSON.stringify(loanBody),
+    });
+    assert.equal(retryRes.status, 201);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Unit: PAN masking, OfficialPanKycProvider (sandbox & cashfree), and provider factory', async () => {
+  assert.equal(maskPan('abcde1234f'), 'XXXXX1234X');
+  assert.throws(() => maskPan('BAD-PAN'), InvalidPanFormatError);
+
+  const defaultCfg = {
+    otpProvider: 'local' as const,
+    twilioAccountSid: '',
+    twilioAuthToken: '',
+    twilioFrom: '',
+    kycProvider: 'local' as const,
+    kycApiBaseUrl: '',
+    kycApiKey: '',
+    kycApiSecret: '',
+  };
+  assert.equal(getSmsProvider(defaultCfg).name, 'simulated-local-sms');
+  assert.equal(getKycProvider(defaultCfg).name, 'simulated-pan-ekyc');
+  assert.equal(isLiveKycEnabled(defaultCfg), false);
+
+  const twilioCfg = {
+    ...defaultCfg,
+    otpProvider: 'twilio' as const,
+    twilioAccountSid: 'AC123',
+    twilioAuthToken: 'tok123',
+    twilioFrom: '+15005550006',
+  };
+  assert.equal(getSmsProvider(twilioCfg).name, 'twilio-sms');
+
+  const sandboxCfg = {
+    ...defaultCfg,
+    kycProvider: 'sandbox' as const,
+    kycApiKey: 'key_live',
+    kycApiSecret: 'sec_live',
+  };
+  assert.equal(getKycProvider(sandboxCfg).name, 'sandbox-pan-ekyc');
+  assert.equal(isLiveKycEnabled(sandboxCfg), true);
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Sandbox.co.in mock verification + masked PAN check
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            status: 'VALID',
+            full_name: 'ASHA KIRANA ENTERPRISES',
+            name_as_per_pan_match: true,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const sandbox = new OfficialPanKycProvider({
+      provider: 'sandbox',
+      apiKey: 'key_test',
+      apiSecret: 'sec_test',
+    });
+    const sandboxRes = await sandbox.verifySyntheticPan('ABCDE1234F', 'Asha Kirana');
+    assert.equal(sandboxRes.verified, true);
+    assert.equal(sandboxRes.kycStatus, 'VERIFIED');
+    assert.equal(sandboxRes.syntheticPanRef, 'XXXXX1234X');
+    assert.equal(sandboxRes.mode, 'LIVE_API');
+    assert.equal(sandboxRes.nameMatch, true);
+
+    // 2. Cashfree mock verification + fallback when Twilio fails
+    globalThis.fetch = (async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('twilio.com')) {
+        return new Response('Offline', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          valid: true,
+          pan_status: 'VALID',
+          registered_name: 'RAMESH VERMA',
+          name_match_score: 92,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const cashfree = new OfficialPanKycProvider({
+      provider: 'cashfree',
+      apiKey: 'cf_id',
+      apiSecret: 'cf_sec',
+    });
+    const cfRes = await cashfree.verifySyntheticPan('PQRST5678K', 'Ramesh Verma');
+    assert.equal(cfRes.verified, true);
+    assert.equal(cfRes.syntheticPanRef, 'XXXXX5678X');
+    assert.equal(cfRes.nameMatch, true);
+
+    const twilio = new TwilioSmsProvider({
+      accountSid: 'AC123',
+      authToken: 'tok123',
+      from: '+15005550006',
+    });
+    const smsFallback = await twilio.sendOtp('9876543210', '654321');
+    assert.equal(smsFallback.sent, true);
+    assert.equal(smsFallback.demoOtp, '654321');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Integration: Firebase Phone Auth /api/auth/firebase-login & role normalization', async () => {
+  assert.equal(normalizeIndianPhoneNumber('+91 9876543210'), '9876543210');
+  assert.equal(normalizeIndianPhoneNumber('12345'), null);
+
+  const srv = await startTestServer();
+  try {
+    // 1. Without Firebase configured -> 503 FIREBASE_NOT_CONFIGURED
+    const unconfiguredRes = await fetch(`${srv.baseUrl}/api/auth/firebase-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: 'dummy-firebase-token-value', role: 'LENDER' }),
+    });
+    assert.equal(unconfiguredRes.status, 503);
+    const uncfgBody = (await unconfiguredRes.json()) as { error: string };
+    assert.equal(uncfgBody.error, 'FIREBASE_NOT_CONFIGURED');
+
+    // 2. Verified Firebase ID token creates user with requested role + Ed25519 VC
+    setFirebaseTokenVerifierForTests(async () => ({
+      uid: 'fb_uid_test_1',
+      phoneNumber: '9844444441',
+    }));
+    const fbRes = await fetch(`${srv.baseUrl}/api/auth/firebase-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: 'verified-firebase-id-token-payload',
+        role: 'LENDER',
+        name: 'Firebase Lender Unit',
+      }),
+    });
+    assert.equal(fbRes.status, 200);
+    const fbBody = (await fbRes.json()) as {
+      token: string;
+      isNewUser: boolean;
+      user: { role: string; phoneNumber: string; vc: VerifiableCredential };
+    };
+    assert.equal(fbBody.isNewUser, true);
+    assert.equal(fbBody.user.role, 'LENDER');
+    assert.equal(fbBody.user.phoneNumber, '9844444441');
+    assert.equal(fbBody.user.vc.credentialSubject.role, 'LENDER');
+
+    // 3. Re-login with AUDITOR role updates non-seeded phone cleanly
+    const fbSwitchRes = await fetch(`${srv.baseUrl}/api/auth/firebase-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: 'verified-firebase-id-token-payload',
+        role: 'AUDITOR',
+      }),
+    });
+    assert.equal(fbSwitchRes.status, 200);
+    const switched = (await fbSwitchRes.json()) as {
+      isNewUser: boolean;
+      user: { role: string; vc: VerifiableCredential };
+    };
+    assert.equal(switched.isNewUser, false);
+    assert.equal(switched.user.role, 'AUDITOR');
+    assert.equal(switched.user.vc.credentialSubject.role, 'AUDITOR');
+  } finally {
+    setFirebaseTokenVerifierForTests(null);
     await srv.close();
   }
 });

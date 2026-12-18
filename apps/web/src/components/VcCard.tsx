@@ -11,7 +11,7 @@ interface VcCardProps {
 
 export const VcCard: React.FC<VcCardProps> = ({
   vc,
-  title = 'Ed25519 Verifiable Credential',
+  title = 'Digital Verifiable Credential',
   compact = false,
 }) => {
   const [verifying, setVerifying] = useState(false);
@@ -29,7 +29,7 @@ export const VcCard: React.FC<VcCardProps> = ({
           </span>
         </div>
         <p className="mt-2 text-sm text-[#64748B]">
-          Complete synthetic eKYC verification (`DEMO-PAN-XXXX`) to mint a signed Ed25519 Verifiable Credential.
+          Complete eKYC verification in the Identity &amp; KYC tab to mint a signed Digital Verifiable Credential.
         </p>
       </div>
     );
@@ -63,7 +63,7 @@ export const VcCard: React.FC<VcCardProps> = ({
           </div>
         </div>
         <span className="rounded-full bg-[#ECFDF5] px-3 py-1 text-xs font-semibold text-[#10B981]">
-          {vc.proof.type}
+          W3C Signed Credential
         </span>
       </div>
 
@@ -93,7 +93,7 @@ export const VcCard: React.FC<VcCardProps> = ({
           </div>
         </div>
         <div className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Ed25519 Signature</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Cryptographic Signature</div>
           <div className="mt-1 font-mono text-xs text-[#0F294A]">
             {shortHash(vc.proof.proofValue, 14, 10)}
           </div>
@@ -109,7 +109,7 @@ export const VcCard: React.FC<VcCardProps> = ({
             className="inline-flex h-10 items-center gap-2 rounded-[12px] bg-[#1B4B9C] px-4 text-xs font-semibold text-white transition hover:bg-[#153C7E] disabled:opacity-60"
           >
             <ShieldCheckIcon className="h-4 w-4" />
-            {verifying ? 'Verifying Ed25519...' : 'Verify Cryptographic Signature'}
+            {verifying ? 'Verifying Signature...' : 'Verify Cryptographic Signature'}
           </button>
           <button
             type="button"
@@ -131,7 +131,7 @@ export const VcCard: React.FC<VcCardProps> = ({
             {result.valid ? (
               <>
                 <CheckCircleIcon className="h-4 w-4" />
-                Ed25519 Signature Valid ({result.role})
+                Cryptographic Signature Valid ({result.role})
               </>
             ) : (
               <>

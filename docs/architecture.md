@@ -68,7 +68,7 @@ Mutable lifecycle columns (`status`, `totalRepaid`, `updatedAt`, `disbursedAmoun
 | Threat Category | Attack Vector | Mitigation Implemented in MitraLoan | Status |
 |---|---|---|---|
 | **S — Spoofing** | Forged borrower/lender identity or VC | Ed25519 VC signature verification (`POST /api/identity/verify`) + per-user Hardhat EVM address bound via `registerParticipant` | Implemented |
-| **T — Tampering** | Silent SQLite mutation of loan terms or documents | Canonical SHA-256 hashes anchored on Hardhat (`MitraLoanRegistry`), byte-verified IPFS downloads, Auditor `verify` endpoint | Implemented |
+| **T — Tampering** | Silent SQLite mutation of loan terms or documents | Canonical `keccak256` hashes anchored on Hardhat (`MitraLoanRegistry`), SHA-256 byte-verified IPFS downloads, Auditor `verify` endpoint | Implemented |
 | **R — Repudiation** | Actor denies submitting, approving, or repaying | Sequential `AuditEvent` log with `actorDid`, `txHash`, `blockNumber`, and immutable EVM event emissions | Implemented |
 | **I — Information Disclosure** | Real PAN/Aadhaar PII or protected attributes leaking into DB/ML | Real PAN & Aadhaar regex blocked with `400` in `KycProvider`; ML schema strictly accepts 8 non-protected numeric features | Implemented |
 | **D — Denial of Service** | Offline/Wi-Fi failure or missing Kubo daemon | Dual-mode IPFS automatic CIDv1 local blockstore fallback; `sql.js` pure WASM SQLite; local Hardhat & synthetic ML startup | Implemented |

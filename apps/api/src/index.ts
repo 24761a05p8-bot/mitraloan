@@ -9,7 +9,9 @@ import identityRouter from './routes/identity.js';
 import loansRouter from './routes/loans.js';
 import documentsRouter from './routes/documents.js';
 import auditRouter from './routes/audit.js';
+import { getKycProvider, getSmsProvider, isLiveKycEnabled } from './providers/index.js';
 import { blockchainClient } from './services/blockchainClient.js';
+import { isFirebaseAdminConfigured } from './services/firebaseAdmin.js';
 import { ipfsClient } from './services/ipfsClient.js';
 import { getMlModelInfo, isMlReachable } from './services/mlClient.js';
 import { piiRegexGuard } from './services/piiGuard.js';
@@ -36,6 +38,14 @@ export function createApp() {
         hardhat,
         ml,
         ipfsMode: kubo ? 'KUBO' : 'LOCAL_BLOCKSTORE',
+      },
+      providers: {
+        otp: config.otpProvider,
+        smsAdapter: getSmsProvider().name,
+        firebaseAdmin: isFirebaseAdminConfigured(),
+        kyc: config.kycProvider,
+        kycAdapter: getKycProvider().name,
+        liveKyc: isLiveKycEnabled(),
       },
     });
   });

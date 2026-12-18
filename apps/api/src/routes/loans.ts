@@ -117,6 +117,21 @@ router.post('/', requireAuth, requireRole('BORROWER', 'ADMIN'), async (req: Auth
   const product = mapProductRow(productRow);
   const { features, purpose } = parsed.data;
 
+  const existingActive = queryOne<{ id: string; status: string }>(
+    db,
+    "SELECT id, status FROM loans WHERE borrower_id = ? AND status NOT IN ('REPAID', 'REJECTED', 'DEFAULTED') LIMIT 1",
+    [req.user.id]
+  );
+  if (existingActive) {
+    res.status(409).json({
+      error: 'ACTIVE_LOAN_EXISTS',
+      message:
+        'You already have an active or pending loan. Complete repayment before applying for a new loan.',
+      activeLoanId: existingActive.id,
+    });
+    return;
+  }
+
   if (
     features.requestedAmount < product.minAmount ||
     features.requestedAmount > product.maxAmount ||
@@ -149,7 +164,8 @@ router.post('/', requireAuth, requireRole('BORROWER', 'ADMIN'), async (req: Auth
   const chainSubmit = await blockchainClient.submitApplication(
     req.user.hardhatAccountIndex,
     applicationHash,
-    features.requestedAmount
+    features.requestedAmount,
+    features.tenureMonths
   );
 
   const interestAmount = Math.round(
@@ -498,11 +514,23 @@ router.post(
 
     const newStatus = parsed.data.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED';
     const now = new Date().toISOString();
+    const payload = { loanId: loan.id, decision: parsed.data.decision, lenderDid: req.user.did };
+    const evHash = computeGenericEventHash(payload);
+
     const receipt =
       loan.onChainLoanId !== null
         ? parsed.data.decision === 'APPROVE'
-          ? await blockchainClient.approveLoan(req.user.hardhatAccountIndex, loan.onChainLoanId, loan.interestAmount)
-          : await blockchainClient.rejectLoan(req.user.hardhatAccountIndex, loan.onChainLoanId)
+          ? await blockchainClient.approveLoan(
+              req.user.hardhatAccountIndex,
+              loan.onChainLoanId,
+              loan.interestAmount,
+              evHash
+            )
+          : await blockchainClient.rejectLoan(
+              req.user.hardhatAccountIndex,
+              loan.onChainLoanId,
+              evHash
+            )
         : null;
 
     execSql(
@@ -528,8 +556,6 @@ router.post(
     };
     insertTransaction(db, tx);
 
-    const payload = { loanId: loan.id, decision: parsed.data.decision, lenderDid: req.user.did };
-    const evHash = computeGenericEventHash(payload);
     const auditEvent: AuditEvent = {
       id: `aud_${crypto.randomUUID().slice(0, 8)}`,
       loanId: loan.id,
@@ -621,7 +647,7 @@ router.post(
       sequence: getNextAuditSequence(db, loan.id),
       eventType: 'LOAN_DISBURSED',
       offChainHash: evHash,
-      onChainHash: receipt ? evHash : null,
+      onChainHash: receipt ? (receipt.payloadHash ?? evHash) : null,
       txHash: receipt?.txHash ?? null,
       blockNumber: receipt?.blockNumber ?? null,
       actorDid: req.user.did,
@@ -705,14 +731,21 @@ router.post(
     }
 
     const now = new Date().toISOString();
-    const receipt =
-      loan.onChainLoanId !== null
-        ? await blockchainClient.repayLoan(req.user.hardhatAccountIndex, loan.onChainLoanId, parsed.data.amount)
-        : null;
-    await paymentProvider.collectRepayment(loan.id, req.user.evmAddress, parsed.data.amount);
-
     const newTotalRepaid = loan.totalRepaid + parsed.data.amount;
     const newStatus = newTotalRepaid >= loan.totalDue ? 'REPAID' : 'REPAYING';
+    const payload = { loanId: loan.id, amount: parsed.data.amount, totalRepaid: newTotalRepaid };
+    const evHash = computeGenericEventHash(payload);
+
+    const receipt =
+      loan.onChainLoanId !== null
+        ? await blockchainClient.repayLoan(
+            req.user.hardhatAccountIndex,
+            loan.onChainLoanId,
+            parsed.data.amount,
+            evHash
+          )
+        : null;
+    await paymentProvider.collectRepayment(loan.id, req.user.evmAddress, parsed.data.amount);
 
     execSql(
       db,
@@ -737,8 +770,6 @@ router.post(
     };
     insertTransaction(db, tx);
 
-    const payload = { loanId: loan.id, amount: parsed.data.amount, totalRepaid: newTotalRepaid };
-    const evHash = computeGenericEventHash(payload);
     const auditEvent: AuditEvent = {
       id: `aud_${crypto.randomUUID().slice(0, 8)}`,
       loanId: loan.id,

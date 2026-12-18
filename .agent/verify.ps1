@@ -33,7 +33,11 @@ Write-Host "=== 1. Required Frozen Files ===" -ForegroundColor Cyan
 ) | ForEach-Object { Check-File $_ }
 
 Write-Host "=== 2. Engineering Guardrail Checks ===" -ForegroundColor Cyan
-$pkgFiles = Get-ChildItem -Path $RepoRoot -Recurse -Filter "package.json" | Where-Object { $_.FullName -notmatch "node_modules" }
+$pkgFiles = @(
+    (Get-Item (Join-Path $RepoRoot "package.json"))
+    (Get-ChildItem -Path (Join-Path $RepoRoot "apps") -Filter "package.json" -Depth 1 -ErrorAction SilentlyContinue)
+    (Get-ChildItem -Path (Join-Path $RepoRoot "packages") -Filter "package.json" -Depth 1 -ErrorAction SilentlyContinue)
+)
 foreach ($pf in $pkgFiles) {
     $raw = Get-Content $pf.FullName -Raw
     if ($raw -match '"better-sqlite3"') {
@@ -48,29 +52,39 @@ Write-Host "[OK] Zero better-sqlite3 / Next.js violations" -ForegroundColor Gree
 Write-Host "=== 3. Toolchain & Test Checks ===" -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    if (Get-Command pnpm -ErrorAction SilentlyContinue) {
-        pnpm typecheck
+    $pnpmCmd = if (Get-Command pnpm.cmd -ErrorAction SilentlyContinue) { "pnpm.cmd" } elseif (Get-Command pnpm -ErrorAction SilentlyContinue) { "pnpm" } else { $null }
+    if ($pnpmCmd) {
+        & $pnpmCmd --filter @mitraloan/shared build
+        if ($LASTEXITCODE -ne 0) { $failures += "shared build failed" }
+
+        & $pnpmCmd typecheck
         if ($LASTEXITCODE -ne 0) { $failures += "pnpm typecheck failed" }
 
-        pnpm --filter @mitraloan/contracts test
+        & $pnpmCmd --filter @mitraloan/contracts test
         if ($LASTEXITCODE -ne 0) { $failures += "Hardhat contract tests failed" }
 
-        pnpm --filter @mitraloan/api test
+        & $pnpmCmd --filter @mitraloan/api test
         if ($LASTEXITCODE -ne 0) { $failures += "API unit tests failed" }
 
-        pnpm --filter @mitraloan/web build
+        & $pnpmCmd --filter @mitraloan/web build
         if ($LASTEXITCODE -ne 0) { $failures += "Web Vite build failed" }
     } else {
         $failures += "pnpm is not installed or not on PATH"
     }
 
-    if (Get-Command pytest -ErrorAction SilentlyContinue) {
+    $venvPytest = Join-Path $RepoRoot "apps\ml\.venv\Scripts\pytest.exe"
+    if (Test-Path $venvPytest) {
         Push-Location (Join-Path $RepoRoot "apps\ml")
-        pytest
+        & $venvPytest tests -v
+        if ($LASTEXITCODE -ne 0) { $failures += "ML pytest failed" }
+        Pop-Location
+    } elseif (Get-Command pytest -ErrorAction SilentlyContinue) {
+        Push-Location (Join-Path $RepoRoot "apps\ml")
+        pytest tests -v
         if ($LASTEXITCODE -ne 0) { $failures += "ML pytest failed" }
         Pop-Location
     } else {
-        $failures += "pytest is not installed or not on PATH"
+        $failures += "pytest is not installed in apps\ml\.venv or on PATH"
     }
 
     if (Get-Command git -ErrorAction SilentlyContinue) {

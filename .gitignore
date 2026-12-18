@@ -25,6 +25,10 @@ data/
 *.db-journal
 .env
 .env.local
+apps/api/.env
+apps/web/.env
+apps/api/firebase-service-account.json
+firebase-service-account.json
 
 # Logs & OS
 *.log

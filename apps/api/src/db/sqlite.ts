@@ -6,6 +6,7 @@ import { config } from '../config.js';
 let sqlModulePromise: Promise<SqlJsStatic> | null = null;
 let dbInstance: Database | null = null;
 let activeDbPath = config.sqliteDbPath;
+let lastKnownMtimeMs = 0;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS users (
@@ -164,6 +165,17 @@ function ensureSchemaMigrations(db: Database): void {
 
 export async function getDb(dbPath = activeDbPath): Promise<Database> {
   if (dbInstance && dbPath === activeDbPath) {
+    if (fs.existsSync(activeDbPath)) {
+      const diskMtime = fs.statSync(activeDbPath).mtimeMs;
+      if (diskMtime > lastKnownMtimeMs + 1) {
+        const SQL = await getSqlModule();
+        dbInstance.close();
+        dbInstance = new SQL.Database(fs.readFileSync(activeDbPath));
+        dbInstance.run(SCHEMA_SQL);
+        ensureSchemaMigrations(dbInstance);
+        lastKnownMtimeMs = diskMtime;
+      }
+    }
     return dbInstance;
   }
   activeDbPath = dbPath;
@@ -173,13 +185,17 @@ export async function getDb(dbPath = activeDbPath): Promise<Database> {
   if (fs.existsSync(activeDbPath)) {
     const fileBuffer = fs.readFileSync(activeDbPath);
     dbInstance = new SQL.Database(fileBuffer);
+    lastKnownMtimeMs = fs.statSync(activeDbPath).mtimeMs;
   } else {
     dbInstance = new SQL.Database();
+    lastKnownMtimeMs = 0;
   }
 
   dbInstance.run(SCHEMA_SQL);
   ensureSchemaMigrations(dbInstance);
-  persistDb();
+  if (!fs.existsSync(activeDbPath)) {
+    persistDb();
+  }
   return dbInstance;
 }
 
@@ -188,6 +204,7 @@ export function persistDb(): void {
   fs.mkdirSync(path.dirname(activeDbPath), { recursive: true });
   const exported = dbInstance.export();
   fs.writeFileSync(activeDbPath, Buffer.from(exported));
+  lastKnownMtimeMs = fs.statSync(activeDbPath).mtimeMs;
 }
 
 export function resetDbForTests(nextDbPath?: string): void {
@@ -195,6 +212,7 @@ export function resetDbForTests(nextDbPath?: string): void {
     dbInstance.close();
     dbInstance = null;
   }
+  lastKnownMtimeMs = 0;
   if (nextDbPath) {
     activeDbPath = nextDbPath;
   }

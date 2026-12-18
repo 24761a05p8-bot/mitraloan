@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import { ethers } from 'ethers';
 import { Router } from 'express';
-import { config } from '../config.js';
 import { getDb, queryAll, queryOne } from '../db/sqlite.js';
 import { findDocumentByCid, mapAuditRow, mapLoanRow } from '../db/repositories.js';
+import { blockchainClient } from '../services/blockchainClient.js';
 import { computeGenericEventHash } from '../services/canonicalHash.js';
 import { ipfsClient } from '../services/ipfsClient.js';
 
@@ -13,24 +11,10 @@ async function verifyDocumentOnChainAnchor(
   onChainLoanId: number | null,
   expectedEventHash: string
 ): Promise<boolean> {
-  if (onChainLoanId === null || !fs.existsSync(config.deploymentFilePath)) {
+  if (onChainLoanId === null) {
     return false;
   }
-  try {
-    const deployment = JSON.parse(fs.readFileSync(config.deploymentFilePath, 'utf8')) as {
-      address: string;
-      abi: ethers.InterfaceAbi;
-    };
-    const provider = new ethers.JsonRpcProvider(config.hardhatRpcUrl);
-    const contract = new ethers.Contract(deployment.address, deployment.abi, provider);
-    const hashes = (await Promise.race([
-      contract.getFunction('getEventHashes')(BigInt(onChainLoanId)),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1200)),
-    ])) as string[];
-    return Array.isArray(hashes) && hashes.some((h) => h.toLowerCase() === expectedEventHash.toLowerCase());
-  } catch {
-    return false;
-  }
+  return blockchainClient.verifyEventHashOnChain(onChainLoanId, expectedEventHash);
 }
 
 router.get('/:cid', async (req, res) => {

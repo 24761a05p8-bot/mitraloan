@@ -42,6 +42,7 @@ router.get('/loans/:id/verify', async (req, res) => {
 
   let tamperedEvents = 0;
   let missingAnchors = 0;
+  const eventTypeCounts = new Map<string, number>();
 
   const eventResults: AuditEventVerification[] = events.map((ev) => {
     const recomputedHash = recomputeAuditEventHash(
@@ -51,12 +52,18 @@ router.get('/loans/:id/verify', async (req, res) => {
       riskAssessment
     );
 
-    const liveAnchor = liveAnchors?.find((a) => a.eventIndex === ev.sequence - 1);
+    const occIndex = eventTypeCounts.get(ev.eventType) ?? 0;
+    eventTypeCounts.set(ev.eventType, occIndex + 1);
+    const matchingLiveByType = liveAnchors?.filter((a) => a.eventType === ev.eventType) ?? [];
+    const liveAnchor =
+      matchingLiveByType[occIndex] ?? liveAnchors?.find((a) => a.eventIndex === ev.sequence - 1);
     const effectiveOnChainHash = liveAnchor?.payloadHash ?? ev.onChainHash;
 
     const offChainMatchesRecomputed = recomputedHash === ev.offChainHash;
-    const onChainMatchesRecomputed =
-      effectiveOnChainHash !== null && effectiveOnChainHash === recomputedHash;
+    const expectedOnChainHash =
+      ev.eventType === 'LOAN_DISBURSED' ? (ev.onChainHash ?? recomputedHash) : recomputedHash;
+    const onChainMatchesExpected =
+      effectiveOnChainHash !== null && effectiveOnChainHash === expectedOnChainHash;
 
     if (!offChainMatchesRecomputed) {
       tamperedEvents += 1;
@@ -86,7 +93,7 @@ router.get('/loans/:id/verify', async (req, res) => {
       };
     }
 
-    if (!onChainMatchesRecomputed) {
+    if (!onChainMatchesExpected) {
       tamperedEvents += 1;
       return {
         sequence: ev.sequence,

@@ -1,6 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { ConfirmationResult } from 'firebase/auth';
 import type { DemoUser, UserRole } from '@mitraloan/shared';
 import { ApiError, apiClient } from '../lib/api';
+import {
+  clearFirebaseRecaptcha,
+  formatFirebaseAuthError,
+  isFirebaseClientConfigured,
+  sendFirebasePhoneOtp,
+} from '../lib/firebase';
 import {
   AlertTriangleIcon,
   ClockIcon,
@@ -30,13 +37,17 @@ const JUDGE_ACCOUNTS: Array<{ phone: string; role: UserRole; label: string }> = 
 ];
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
+  const firebaseEnabled = isFirebaseClientConfigured();
+
   const [step, setStep] = useState<'PHONE' | 'OTP'>('PHONE');
   const [phoneNumber, setPhoneNumber] = useState('9000000001');
   const [role, setRole] = useState<UserRole>('BORROWER');
   const [displayName, setDisplayName] = useState('');
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [secondsLeft, setSecondsLeft] = useState(300);
+  const [resendSecondsLeft, setResendSecondsLeft] = useState(0);
   const [attemptsLeft, setAttemptsLeft] = useState(3);
+  const [confirmationResult, setConfirmationResult] = useState<ConfirmationResult | null>(null);
   const [smsPayload, setSmsPayload] = useState<{
     phoneNumber: string;
     otp: string;
@@ -48,14 +59,30 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   const [error, setError] = useState<string | null>(null);
 
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const hasActiveExpiry = step === 'OTP' && secondsLeft > 0;
+  const hasActiveResendCooldown = step === 'OTP' && resendSecondsLeft > 0;
 
   useEffect(() => {
-    if (step !== 'OTP' || secondsLeft <= 0) return;
+    if (!hasActiveExpiry) return;
     const timer = setInterval(() => {
       setSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
     return () => clearInterval(timer);
-  }, [step, secondsLeft]);
+  }, [hasActiveExpiry]);
+
+  useEffect(() => {
+    if (!hasActiveResendCooldown) return;
+    const timer = setInterval(() => {
+      setResendSecondsLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveResendCooldown]);
+
+  useEffect(() => {
+    return () => {
+      clearFirebaseRecaptcha();
+    };
+  }, []);
 
   const formatCountdown = (sec: number) => {
     const mins = Math.floor(sec / 60);
@@ -68,28 +95,50 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
     setError(null);
     const cleaned = phoneNumber.replace(/\D/g, '');
     if (!/^[6-9]\d{9}$/.test(cleaned)) {
-      setError('Enter a valid 10-digit Indian demo mobile number starting with 6–9.');
+      setError('Enter a valid 10-digit Indian mobile number starting with 6–9.');
       return;
     }
 
     setLoading(true);
     try {
-      const res = await apiClient.requestOtp(cleaned);
-      setPhoneNumber(cleaned);
-      setStep('OTP');
-      setOtpDigits(['', '', '', '', '', '']);
-      setSecondsLeft(res.expiresInSeconds || 300);
-      setAttemptsLeft(3);
-      if (res.demoOtp) {
-        setSmsPayload({
-          phoneNumber: cleaned,
-          otp: res.demoOtp,
-          expiresInSeconds: res.expiresInSeconds || 300,
-        });
+      if (firebaseEnabled) {
+        const confirmation = await sendFirebasePhoneOtp(cleaned, 'recaptcha-container');
+        setConfirmationResult(confirmation);
+        setPhoneNumber(cleaned);
+        setStep('OTP');
+        setOtpDigits(['', '', '', '', '', '']);
+        setSecondsLeft(300);
+        setResendSecondsLeft(30);
+        setAttemptsLeft(3);
+        setSmsPayload(null);
+      } else {
+        const res = await apiClient.requestOtp(cleaned);
+        setConfirmationResult(null);
+        setPhoneNumber(cleaned);
+        setStep('OTP');
+        setOtpDigits(['', '', '', '', '', '']);
+        setSecondsLeft(res.expiresInSeconds || 300);
+        setResendSecondsLeft(30);
+        setAttemptsLeft(3);
+        if (res.demoOtp) {
+          setSmsPayload({
+            phoneNumber: cleaned,
+            otp: res.demoOtp,
+            expiresInSeconds: res.expiresInSeconds || 300,
+          });
+        } else {
+          setSmsPayload(null);
+        }
       }
       setTimeout(() => otpInputRefs.current[0]?.focus(), 50);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send verification code.');
+      setError(
+        firebaseEnabled
+          ? formatFirebaseAuthError(err)
+          : err instanceof Error
+            ? err.message
+            : 'Failed to send verification code.'
+      );
     } finally {
       setLoading(false);
     }
@@ -106,19 +155,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
     setLoading(true);
     try {
-      const res = await apiClient.verifyOtp(
-        phoneNumber,
-        code,
-        role,
-        displayName.trim() || undefined
-      );
-      setSmsPayload(null);
-      onAuthenticated(res.token, res.user);
+      if (firebaseEnabled && confirmationResult) {
+        const credential = await confirmationResult.confirm(code);
+        const idToken = await credential.user.getIdToken();
+        const res = await apiClient.firebaseLogin(
+          idToken,
+          role,
+          displayName.trim() || undefined
+        );
+        clearFirebaseRecaptcha();
+        setSmsPayload(null);
+        onAuthenticated(res.token, res.user);
+      } else {
+        const res = await apiClient.verifyOtp(
+          phoneNumber,
+          code,
+          role,
+          displayName.trim() || undefined
+        );
+        setSmsPayload(null);
+        onAuthenticated(res.token, res.user);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAttemptsLeft((prev) => Math.max(0, prev - 1));
       }
-      setError(err instanceof Error ? err.message : 'OTP verification failed.');
+      setError(
+        firebaseEnabled && !(err instanceof ApiError)
+          ? formatFirebaseAuthError(err)
+          : err instanceof Error
+            ? err.message
+            : 'OTP verification failed.'
+      );
     } finally {
       setLoading(false);
     }
@@ -131,7 +199,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       const otpRes = await apiClient.requestOtp(target.phone);
       const code = otpRes.demoOtp;
       if (!code) {
-        throw new Error('Demo OTP unavailable from local SMS adapter.');
+        throw new Error(
+          'Quick-Switch requires local OTP mode (`OTP_PROVIDER=local`). Enter your mobile number above to receive a live SMS.'
+        );
       }
       const authRes = await apiClient.verifyOtp(target.phone, code, target.role);
       setSmsPayload(null);
@@ -191,7 +261,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] lg:grid lg:grid-cols-12">
+    <>
+      <div id="recaptcha-container" className="hidden" />
       {smsPayload && (
         <SmsToast
           phoneNumber={smsPayload.phoneNumber}
@@ -202,12 +273,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
         />
       )}
 
+      <div className="min-h-screen w-full bg-[#F8FAFC] lg:grid lg:grid-cols-12">
+
       {/* Left Deep Navy Showcase */}
       <aside className="flex flex-col justify-between bg-[#0F294A] px-8 py-10 text-white lg:col-span-5 lg:px-12 lg:py-14">
         <div>
           <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-medium text-[#ECFDF5]">
             <span className="h-2 w-2 rounded-full bg-[#10B981]" />
-            FinChain Forge 2K26 · Local-First Trust Stack
+            FinChain Forge 2K26 · Trust Stack
           </div>
 
           <h1 className="mt-6 font-display text-3xl font-bold leading-tight tracking-tight text-white">
@@ -225,10 +298,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
               </span>
               <div>
                 <h2 className="font-display text-sm font-semibold text-white">
-                  Real Ed25519 Verifiable Credentials
+                  Verified Digital Identity Credentials
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-300">
-                  Cryptographically signed DIDs with strict PII blocking and synthetic KYC tokens.
+                  Cryptographically signed DIDs with pluggable PAN verification and masked storage.
                 </p>
               </div>
             </div>
@@ -278,30 +351,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
         </div>
 
         <div className="mt-10 border-t border-white/10 pt-5 text-xs text-slate-400">
-          Simulated Hackathon Environment — Synthetic Data Only. Zero real bank, PAN, or Aadhaar collection.
+          {firebaseEnabled
+            ? 'Firebase Phone Auth active · Local Smart Contract & ML Trust Stack.'
+            : 'Simulated Hackathon Environment — Synthetic Data Only. Zero real bank or Aadhaar collection.'}
         </div>
       </aside>
 
       {/* Right Auth Card */}
       <main className="flex items-center justify-center px-6 py-10 lg:col-span-7 lg:px-12">
         <div className="w-full max-w-lg rounded-[16px] border border-[#E2E8F0] bg-white p-8 shadow-hero">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <img
               src="/mitraloan-logo.png"
               alt="MitraLoan"
               className="h-11 w-auto object-contain"
             />
-            <span className="rounded-full bg-[#ECFDF5] px-3 py-1 text-xs font-semibold text-[#10B981]">
-              {step === 'PHONE' ? 'Step 1 of 2' : 'Step 2 of 2'}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-[#64748B]">
+                {firebaseEnabled ? 'Firebase Phone Auth' : 'SMS OTP'}
+              </span>
+              <span className="rounded-full bg-[#ECFDF5] px-3 py-1 text-xs font-semibold text-[#10B981]">
+                {step === 'PHONE' ? 'Step 1 of 2' : 'Step 2 of 2'}
+              </span>
+            </div>
           </div>
 
           <h2 className="mt-6 font-display text-[22px] font-semibold leading-[28px] text-[#0F294A]">
-            {step === 'PHONE' ? 'Sign in with Demo Mobile' : 'Verify 6-Digit Code'}
+            {step === 'PHONE' ? 'Sign in with Mobile Number' : 'Verify 6-Digit Code'}
           </h2>
           <p className="mt-1.5 text-sm text-[#64748B]">
             {step === 'PHONE'
-              ? 'Enter any 10-digit synthetic Indian mobile number to receive a one-time code.'
+              ? 'Enter your 10-digit Indian mobile number to receive a one-time verification code.'
               : `Enter the verification code dispatched to +91 ${phoneNumber}.`}
           </p>
 
@@ -316,7 +396,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             <form onSubmit={handleRequestOtp} className="mt-6 space-y-5">
               <div>
                 <label className="block text-xs font-medium text-[#0F294A]">
-                  10-Digit Demo Mobile Number
+                  10-Digit Mobile Number
                 </label>
                 <div className="mt-2 flex h-[52px] items-center overflow-hidden rounded-[12px] border border-[#E2E8F0] bg-white focus-within:border-[#1B4B9C] focus-within:ring-2 focus-within:ring-[#1B4B9C]/15">
                   <span className="flex h-full items-center border-r border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm font-semibold text-[#0F294A] tabular-nums">
@@ -337,7 +417,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
               <div>
                 <label className="block text-xs font-medium text-[#0F294A]">
-                  Participant Role (for new registrations)
+                  Participant Role
                 </label>
                 <div className="mt-2 grid grid-cols-2 gap-2.5">
                   {ROLES.map((item) => {
@@ -415,26 +495,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   ))}
                 </div>
 
-                <div className="mt-3 flex items-center justify-between text-xs">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span
                     className={`font-medium tabular-nums ${
                       attemptsLeft <= 1 ? 'text-[#EF4444]' : 'text-[#64748B]'
                     }`}
                   >
-                    Attempts remaining: {attemptsLeft} / 3
+                    {firebaseEnabled
+                      ? `Role: ${role}`
+                      : `Attempts remaining: ${attemptsLeft} / 3`}
                   </span>
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
                       onClick={() => handleRequestOtp()}
-                      disabled={loading}
-                      className="font-semibold text-[#1B4B9C] hover:underline"
+                      disabled={loading || resendSecondsLeft > 0}
+                      className="font-semibold text-[#1B4B9C] hover:underline disabled:text-[#64748B] disabled:no-underline"
                     >
-                      Resend Code
+                      {resendSecondsLeft > 0
+                        ? `Resend in ${resendSecondsLeft}s`
+                        : 'Resend Code'}
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        clearFirebaseRecaptcha();
+                        setConfirmationResult(null);
                         setStep('PHONE');
                         setError(null);
                       }}
@@ -448,7 +534,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
               <button
                 type="submit"
-                disabled={loading || secondsLeft === 0 || attemptsLeft === 0}
+                disabled={loading || secondsLeft === 0 || (!firebaseEnabled && attemptsLeft === 0)}
                 className="h-[52px] w-full rounded-[12px] bg-[#1B4B9C] font-display text-sm font-semibold text-white transition hover:bg-[#153C7E] disabled:opacity-60"
               >
                 {loading ? 'Verifying & Signing In...' : 'Verify & Sign In'}
@@ -457,38 +543,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           )}
 
           {/* Discreet Collapsible Judge Quick-Switch */}
-          <div className="mt-7 border-t border-[#E2E8F0] pt-4">
-            <button
-              type="button"
-              onClick={() => setShowJudgeBar((prev) => !prev)}
-              className="flex w-full items-center justify-between text-xs font-medium text-[#64748B] hover:text-[#0F294A]"
-            >
-              <span>Judge Quick-Switch (Seeded Accounts)</span>
-              <span>{showJudgeBar ? 'Hide' : 'Show'}</span>
-            </button>
+          {!firebaseEnabled && (
+            <div className="mt-7 border-t border-[#E2E8F0] pt-4">
+              <button
+                type="button"
+                onClick={() => setShowJudgeBar((prev) => !prev)}
+                className="flex w-full items-center justify-between text-xs font-medium text-[#64748B] hover:text-[#0F294A]"
+              >
+                <span>Judge Quick-Switch (Seeded Accounts)</span>
+                <span>{showJudgeBar ? 'Hide' : 'Show'}</span>
+              </button>
 
-            {showJudgeBar && (
-              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {JUDGE_ACCOUNTS.map((acct) => (
-                  <button
-                    key={acct.phone}
-                    type="button"
-                    disabled={quickSwitching !== null}
-                    onClick={() => handleQuickSwitch(acct)}
-                    className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-2 text-left transition hover:border-[#1B4B9C] disabled:opacity-60"
-                  >
-                    <div className="font-display text-xs font-semibold text-[#0F294A]">
-                      {quickSwitching === acct.role ? 'Signing in...' : acct.label}
-                    </div>
-                    <div className="text-[11px] text-[#64748B] tabular-nums">{acct.phone}</div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+              {showJudgeBar && (
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {JUDGE_ACCOUNTS.map((acct) => (
+                    <button
+                      key={acct.phone}
+                      type="button"
+                      disabled={quickSwitching !== null}
+                      onClick={() => handleQuickSwitch(acct)}
+                      className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-2 text-left transition hover:border-[#1B4B9C] disabled:opacity-60"
+                    >
+                      <div className="font-display text-xs font-semibold text-[#0F294A]">
+                        {quickSwitching === acct.role ? 'Signing in...' : acct.label}
+                      </div>
+                      <div className="text-[11px] text-[#64748B] tabular-nums">{acct.phone}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </main>
     </div>
+    </>
   );
 };
 

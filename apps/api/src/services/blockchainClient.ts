@@ -5,6 +5,10 @@ import { config } from '../config.js';
 
 const HARDHAT_MNEMONIC =
   'test test test test test test test test test test test junk';
+const HARDHAT_NETWORK = ethers.Network.from({
+  name: 'hardhat-local',
+  chainId: 31337,
+});
 
 const ROLE_ENUM: Record<UserRole, number> = {
   BORROWER: 1,
@@ -51,6 +55,7 @@ export interface OnChainReceipt {
   txHash: string;
   blockNumber: number;
   onChainLoanId?: number;
+  payloadHash?: string;
 }
 
 export interface OnChainAuditAnchor {
@@ -63,14 +68,31 @@ export interface OnChainAuditAnchor {
 }
 
 function extractRevertData(err: unknown, depth = 0): string | null {
-  if (!err || typeof err !== 'object' || depth > 5) return null;
+  if (!err || typeof err !== 'object' || depth > 6) return null;
   const record = err as Record<string, unknown>;
   if (typeof record.data === 'string' && record.data.startsWith('0x') && record.data.length > 2) {
     return record.data;
   }
-  for (const key of ['info', 'error', 'cause']) {
+  for (const key of ['info', 'error', 'cause', 'data']) {
     if (record[key] && typeof record[key] === 'object') {
       const found = extractRevertData(record[key], depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function extractRevertTxHash(err: unknown, depth = 0): string | null {
+  if (!err || typeof err !== 'object' || depth > 6) return null;
+  const record = err as Record<string, unknown>;
+  for (const key of ['txHash', 'transactionHash', 'hash']) {
+    if (typeof record[key] === 'string' && /^0x[0-9a-fA-F]{64}$/.test(String(record[key]))) {
+      return String(record[key]);
+    }
+  }
+  for (const key of ['info', 'error', 'cause', 'data']) {
+    if (record[key] && typeof record[key] === 'object') {
+      const found = extractRevertTxHash(record[key], depth + 1);
       if (found) return found;
     }
   }
@@ -85,20 +107,65 @@ function normalizeBytes32(hexOrText: string): string {
 }
 
 export class BlockchainClient {
+  private provider: ethers.JsonRpcProvider | null = null;
+
   private getProvider(): ethers.JsonRpcProvider {
-    return new ethers.JsonRpcProvider(config.hardhatRpcUrl);
+    if (!this.provider) {
+      const fetchReq = new ethers.FetchRequest(config.hardhatRpcUrl);
+      fetchReq.timeout = 1500;
+      this.provider = new ethers.JsonRpcProvider(fetchReq, HARDHAT_NETWORK, {
+        staticNetwork: HARDHAT_NETWORK,
+        cacheTimeout: -1,
+      });
+    }
+    return this.provider;
+  }
+
+  dispose(): void {
+    if (this.provider) {
+      this.provider.destroy();
+      this.provider = null;
+    }
   }
 
   async isReachable(): Promise<boolean> {
+    const fetchReq = new ethers.FetchRequest(config.hardhatRpcUrl);
+    fetchReq.timeout = 1200;
+    const probe = new ethers.JsonRpcProvider(fetchReq, HARDHAT_NETWORK, {
+      staticNetwork: HARDHAT_NETWORK,
+    });
     try {
-      const provider = this.getProvider();
       await Promise.race([
-        provider.getBlockNumber(),
+        probe.getBlockNumber(),
         new Promise((_, reject) =>
           setTimeout(() => reject(new Error('timeout')), 1200)
         ),
       ]);
       return true;
+    } catch {
+      return false;
+    } finally {
+      probe.destroy();
+    }
+  }
+
+  async verifyEventHashOnChain(
+    onChainLoanId: number,
+    expectedEventHash: string
+  ): Promise<boolean> {
+    const contract = this.getContract(0);
+    if (!contract) return false;
+    try {
+      const hashes = (await Promise.race([
+        contract.getFunction('getEventHashes')(BigInt(onChainLoanId)),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('timeout')), 1200)
+        ),
+      ])) as string[];
+      return (
+        Array.isArray(hashes) &&
+        hashes.some((h) => h.toLowerCase() === expectedEventHash.toLowerCase())
+      );
     } catch {
       return false;
     }
@@ -358,7 +425,18 @@ export class BlockchainClient {
     try {
       const tx = await contract.getFunction('disburseLoan')(BigInt(onChainLoanId));
       const receipt = await tx.wait();
-      return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+      let payloadHash: string | undefined;
+      for (const log of receipt.logs) {
+        try {
+          const parsed = contract.interface.parseLog(log);
+          if (parsed?.name === 'AuditAnchored' && String(parsed.args[2]) === 'LOAN_DISBURSED') {
+            payloadHash = String(parsed.args[3]);
+          }
+        } catch {
+          // ignore non-matching logs
+        }
+      }
+      return { txHash: receipt.hash, blockNumber: receipt.blockNumber, payloadHash };
     } catch {
       return null;
     }
@@ -498,24 +576,38 @@ export class BlockchainClient {
       }
       throw new Error(`Expected EVM revert for ${params.action}, but transaction succeeded.`);
     } catch (err) {
+      const revertTxHash = extractRevertTxHash(err);
       const revertData = extractRevertData(err);
       if (revertData) {
-        const decoded = contract.interface.parseError(revertData);
-        if (decoded) {
-          return {
-            reverted: true,
-            errorName: decoded.name,
-            reason: `${decoded.name}(${decoded.args.map((a) => String(a)).join(', ')})`,
-            txHash: null,
-          };
+        try {
+          const decoded = contract.interface.parseError(revertData);
+          if (decoded) {
+            return {
+              reverted: true,
+              errorName: decoded.name,
+              reason: `${decoded.name}(${decoded.args.map((a) => String(a)).join(', ')})`,
+              txHash: revertTxHash,
+            };
+          }
+        } catch {
+          // fall through to message matching
         }
       }
       const message = err instanceof Error ? err.message : String(err);
+      const customErrMatch = message.match(/reverted with custom error '([A-Za-z0-9_]+)\(([^)]*)\)'/);
+      if (customErrMatch) {
+        return {
+          reverted: true,
+          errorName: customErrMatch[1]!,
+          reason: `${customErrMatch[1]}(${customErrMatch[2]})`,
+          txHash: revertTxHash,
+        };
+      }
       return {
         reverted: true,
         errorName: 'EvmRevert',
-        reason: message,
-        txHash: null,
+        reason: message.slice(0, 240),
+        txHash: revertTxHash,
       };
     }
   }

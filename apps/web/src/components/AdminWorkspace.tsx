@@ -209,7 +209,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({ token, user }) =
             </div>
           </div>
 
-          <VcCard vc={user.vc} title="Admin Session Ed25519 Verifiable Credential" />
+          <VcCard vc={user.vc} title="Admin Session Digital Verifiable Credential" />
         </div>
       )}
 
@@ -258,6 +258,45 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({ token, user }) =
             ))}
           </div>
 
+          {health?.providers && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="rounded-[16px] border border-[#E2E8F0] bg-white p-5">
+                <div className="flex items-center justify-between">
+                  <span className="font-display text-sm font-semibold text-[#0F294A]">
+                    OTP Delivery Adapter
+                  </span>
+                  <span className="rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-[11px] font-semibold text-[#10B981]">
+                    {health.providers.otp.toUpperCase()}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs text-[#64748B]">
+                  Active SMS adapter: <span className="font-mono text-[#0F294A]">{health.providers.smsAdapter}</span> ·
+                  Firebase Admin: <span className="font-semibold">{health.providers.firebaseAdmin ? 'Configured' : 'Standby'}</span>
+                </p>
+              </div>
+
+              <div className="rounded-[16px] border border-[#E2E8F0] bg-white p-5">
+                <div className="flex items-center justify-between">
+                  <span className="font-display text-sm font-semibold text-[#0F294A]">
+                    PAN Verification / eKYC Adapter
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                      health.providers.liveKyc
+                        ? 'bg-[#ECFDF5] text-[#10B981]'
+                        : 'bg-[#F8FAFC] text-[#1B4B9C]'
+                    }`}
+                  >
+                    {health.providers.liveKyc ? 'LIVE PAN API' : 'SANDBOX DEMO'}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs text-[#64748B]">
+                  Active KYC adapter: <span className="font-mono text-[#0F294A]">{health.providers.kycAdapter}</span>
+                </p>
+              </div>
+            </div>
+          )}
+
           {mlInfo && (
             <div className="rounded-[16px] border border-[#E2E8F0] bg-white p-6">
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E2E8F0] pb-4">
@@ -282,14 +321,17 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({ token, user }) =
 
               {mlInfo.cvMetrics && Object.keys(mlInfo.cvMetrics).length > 0 && (
                 <div className="mt-4 grid gap-3 sm:grid-cols-3">
-                  {Object.entries(mlInfo.cvMetrics)
-                    .filter(([, val]) => typeof val === 'number')
-                    .slice(0, 3)
-                    .map(([metric, val]) => (
-                      <div key={metric} className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-medium uppercase text-[#64748B]">{metric}</div>
+                  {[
+                    { label: '5-Fold CV ROC-AUC', value: mlInfo.cvMetrics.rocAuc },
+                    { label: '5-Fold Weighted F1', value: mlInfo.cvMetrics.weightedF1 ?? mlInfo.cvMetrics.f1Weighted },
+                    { label: '5-Fold Brier Score', value: mlInfo.cvMetrics.brierScore },
+                  ]
+                    .filter((item) => typeof item.value === 'number')
+                    .map((item) => (
+                      <div key={item.label} className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                        <div className="text-[11px] font-medium uppercase text-[#64748B]">{item.label}</div>
                         <div className="mt-1 font-display text-xl font-bold text-[#0F294A] tabular-nums">
-                          {Number(val).toFixed(4)}
+                          {Number(item.value).toFixed(4)}
                         </div>
                       </div>
                     ))}

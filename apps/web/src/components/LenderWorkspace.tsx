@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AuditEvent,
   DemoUser,
@@ -67,6 +67,11 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
 
+  const selectedLoanIdRef = useRef('');
+  const guardrailLoanIdRef = useRef('');
+  selectedLoanIdRef.current = selectedLoanId;
+  guardrailLoanIdRef.current = guardrailLoanId;
+
   const loadPortfolio = useCallback(async () => {
     try {
       const res = await apiClient.listLoans();
@@ -81,17 +86,17 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
       });
       setDetailsByLoan(map);
 
-      if (!selectedLoanId && res.loans[0]) {
+      if (!selectedLoanIdRef.current && res.loans[0]) {
         setSelectedLoanId(res.loans[0].id);
       }
-      if (!guardrailLoanId) {
+      if (!guardrailLoanIdRef.current) {
         const onChainLoan = res.loans.find((l) => l.onChainLoanId !== null);
         if (onChainLoan) setGuardrailLoanId(onChainLoan.id);
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load lender queue.');
     }
-  }, [selectedLoanId, guardrailLoanId]);
+  }, []);
 
   useEffect(() => {
     void loadPortfolio();
@@ -297,6 +302,12 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
                 </div>
               );
             })}
+
+            {loans.length === 0 && (
+              <div className="rounded-[16px] border border-[#E2E8F0] bg-white p-6 text-center text-xs text-[#64748B]">
+                No loan applications in the underwriting queue yet.
+              </div>
+            )}
           </div>
 
           <div className="space-y-6 lg:col-span-8">
@@ -678,9 +689,9 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
                   {guardrailResult.payload.errorName}
                 </span>
               </div>
-              <div className="mt-3 rounded-[12px] border border-[#EF4444]/20 bg-white p-3.5 font-mono text-xs text-[#0F294A]">
+              <div className="mt-3 overflow-x-auto break-words rounded-[12px] border border-[#EF4444]/20 bg-white p-3.5 font-mono text-xs text-[#0F294A]">
                 <div>Action: {guardrailResult.action}</div>
-                <div className="mt-1">Decoded Revert: {guardrailResult.payload.reason}</div>
+                <div className="mt-1 break-words">Decoded Revert: {guardrailResult.payload.reason}</div>
                 <div className="mt-1 text-[#64748B]">
                   Persisted Failed Tx Record: {guardrailResult.payload.txRecordId}
                 </div>

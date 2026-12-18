@@ -35,6 +35,7 @@ export class SimulatedSmsProvider implements SmsProvider {
       sent: true,
       phoneNumber,
       expiresInSeconds: 300,
+      provider: this.name,
       demoOtp: otp,
     };
   }
@@ -43,7 +44,7 @@ export class SimulatedSmsProvider implements SmsProvider {
 export class SimulatedKycProvider implements KycProvider {
   readonly name = 'simulated-pan-ekyc';
 
-  async verifySyntheticPan(rawRef: string): Promise<KycVerifyResult> {
+  async verifySyntheticPan(rawRef: string, _fullName?: string): Promise<KycVerifyResult> {
     const ref = rawRef.trim().toUpperCase();
 
     if (detectRealPii(rawRef) || detectRealPii(ref)) {
@@ -57,6 +58,10 @@ export class SimulatedKycProvider implements KycProvider {
         verified: false,
         kycStatus: 'FAILED',
         syntheticPanRef: ref,
+        mode: 'SANDBOX_DEMO',
+        provider: this.name,
+        nameMatch: null,
+        registeredName: null,
         reason: 'Simulated eKYC verification failed for DEMO-PAN-FAIL.',
       };
     }
@@ -71,6 +76,10 @@ export class SimulatedKycProvider implements KycProvider {
       verified: true,
       kycStatus: 'VERIFIED',
       syntheticPanRef: ref,
+      mode: 'SANDBOX_DEMO',
+      provider: this.name,
+      nameMatch: null,
+      registeredName: null,
     };
   }
 }

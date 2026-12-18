@@ -112,6 +112,21 @@ export interface HealthResponse {
     ml: boolean;
     ipfsMode: 'KUBO' | 'LOCAL_BLOCKSTORE';
   };
+  providers?: {
+    otp: 'local' | 'twilio' | 'firebase';
+    smsAdapter: string;
+    firebaseAdmin: boolean;
+    kyc: 'local' | 'sandbox' | 'cashfree';
+    kycAdapter: string;
+    liveKyc: boolean;
+  };
+}
+
+export interface KycConfigResponse {
+  kycProvider: 'local' | 'sandbox' | 'cashfree';
+  providerName: string;
+  liveApi: boolean;
+  mode: 'LIVE_API' | 'SANDBOX_DEMO';
 }
 
 export interface MlModelInfoResponse {
@@ -138,6 +153,7 @@ export interface RequestOtpResponse {
   sent: boolean;
   phoneNumber: string;
   expiresInSeconds: number;
+  provider?: string;
   demoOtp?: string;
   otpSent?: boolean;
   isNewUser?: boolean;
@@ -147,6 +163,10 @@ export interface VerifyKycResponse {
   verified: boolean;
   kycStatus: 'PENDING' | 'VERIFIED' | 'FAILED';
   syntheticPanRef: string;
+  mode?: 'SANDBOX_DEMO' | 'LIVE_API';
+  provider?: string;
+  nameMatch?: boolean | null;
+  registeredName?: string | null;
   vc: VerifiableCredential | null;
   reason?: string;
 }
@@ -194,14 +214,26 @@ export const apiClient = {
       body: JSON.stringify({ phoneNumber, otp, role, name }),
     }),
 
+  firebaseLogin: (idToken: string, role?: UserRole, name?: string) =>
+    requestJson<{ token: string; user: DemoUser; isNewUser: boolean }>('/auth/firebase-login', {
+      method: 'POST',
+      body: JSON.stringify({ idToken, role, name }),
+    }),
+
   me: (token: string) => requestJson<{ user: DemoUser }>('/auth/me', {}, token),
 
-  verifyKyc: (token: string, syntheticPanRef: string) =>
+  getKycConfig: () => requestJson<KycConfigResponse>('/identity/kyc-config'),
+
+  verifyKyc: (token: string, syntheticPanRef: string, fullName?: string) =>
     requestJson<VerifyKycResponse>(
       '/identity/verify-kyc',
       {
         method: 'POST',
-        body: JSON.stringify({ syntheticPanRef }),
+        body: JSON.stringify({
+          syntheticPanRef,
+          pan: syntheticPanRef,
+          ...(fullName?.trim() ? { fullName: fullName.trim() } : {}),
+        }),
       },
       token
     ),

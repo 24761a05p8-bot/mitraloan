@@ -4,6 +4,7 @@ export interface SmsSendResult {
   sent: boolean;
   phoneNumber: string;
   expiresInSeconds: number;
+  provider?: string;
   demoOtp?: string;
 }
 
@@ -16,12 +17,16 @@ export interface KycVerifyResult {
   verified: boolean;
   kycStatus: KycStatus;
   syntheticPanRef: string;
+  mode?: 'SANDBOX_DEMO' | 'LIVE_API';
+  provider?: string;
+  nameMatch?: boolean | null;
+  registeredName?: string | null;
   reason?: string;
 }
 
 export interface KycProvider {
   readonly name: string;
-  verifySyntheticPan(syntheticPanRef: string): Promise<KycVerifyResult>;
+  verifySyntheticPan(syntheticPanRef: string, fullName?: string): Promise<KycVerifyResult>;
 }
 
 export interface PaymentTransferResult {
