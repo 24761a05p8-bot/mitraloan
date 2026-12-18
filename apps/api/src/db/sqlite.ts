@@ -25,8 +25,11 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS otp_codes (
   phone_number TEXT PRIMARY KEY,
-  otp TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
+  otp TEXT NOT NULL DEFAULT '',
+  otp_hash TEXT NOT NULL DEFAULT '',
+  expires_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  used INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -145,6 +148,20 @@ async function getSqlModule(): Promise<SqlJsStatic> {
   return sqlModulePromise;
 }
 
+function ensureSchemaMigrations(db: Database): void {
+  const cols = queryAll<{ name: string }>(db, 'PRAGMA table_info(otp_codes)');
+  const names = new Set(cols.map((c) => String(c.name)));
+  if (!names.has('otp_hash')) {
+    db.run("ALTER TABLE otp_codes ADD COLUMN otp_hash TEXT NOT NULL DEFAULT ''");
+  }
+  if (!names.has('attempts')) {
+    db.run('ALTER TABLE otp_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!names.has('used')) {
+    db.run('ALTER TABLE otp_codes ADD COLUMN used INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
 export async function getDb(dbPath = activeDbPath): Promise<Database> {
   if (dbInstance && dbPath === activeDbPath) {
     return dbInstance;
@@ -161,6 +178,7 @@ export async function getDb(dbPath = activeDbPath): Promise<Database> {
   }
 
   dbInstance.run(SCHEMA_SQL);
+  ensureSchemaMigrations(dbInstance);
   persistDb();
   return dbInstance;
 }
@@ -172,10 +190,13 @@ export function persistDb(): void {
   fs.writeFileSync(activeDbPath, Buffer.from(exported));
 }
 
-export function resetDbForTests(): void {
+export function resetDbForTests(nextDbPath?: string): void {
   if (dbInstance) {
     dbInstance.close();
     dbInstance = null;
+  }
+  if (nextDbPath) {
+    activeDbPath = nextDbPath;
   }
 }
 

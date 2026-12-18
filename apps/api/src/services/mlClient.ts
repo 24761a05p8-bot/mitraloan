@@ -1,6 +1,29 @@
 import type { LoanNumericFeatures, MlPredictResponse } from '@mitraloan/shared';
 import { config } from '../config.js';
 
+export interface MlModelInfoResponse {
+  modelName: string;
+  modelVersion: string;
+  protectedAttributesExcluded: string[];
+  featureNames: Array<keyof LoanNumericFeatures>;
+}
+
+const FALLBACK_MODEL_INFO: MlModelInfoResponse = {
+  modelName: 'MitraLoan-FairCredit-LR-IF',
+  modelVersion: '1.0.0',
+  protectedAttributesExcluded: ['age', 'gender', 'caste', 'religion', 'region'],
+  featureNames: [
+    'monthlyIncome',
+    'monthlyExpenses',
+    'existingDebtObligations',
+    'requestedAmount',
+    'tenureMonths',
+    'businessVintageMonths',
+    'avgMonthlyDigitalTxnVolume',
+    'pastOnTimeRepaymentRatio',
+  ],
+};
+
 export async function isMlReachable(): Promise<boolean> {
   try {
     const res = await fetch(`${config.mlServiceUrl}/health`, {
@@ -10,6 +33,20 @@ export async function isMlReachable(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function getMlModelInfo(): Promise<MlModelInfoResponse> {
+  try {
+    const res = await fetch(`${config.mlServiceUrl}/model-info`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.ok) {
+      return (await res.json()) as MlModelInfoResponse;
+    }
+  } catch {
+    // Deterministic fallback if ML service isn't started yet
+  }
+  return FALLBACK_MODEL_INFO;
 }
 
 export async function scoreLoanApplication(

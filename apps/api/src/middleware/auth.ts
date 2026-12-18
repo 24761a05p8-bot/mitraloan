@@ -1,10 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { DemoUser, UserRole } from '@mitraloan/shared';
-import { getDb, queryOne } from '../db/sqlite.js';
-import { mapUserRow } from '../db/repositories.js';
+import { getDb } from '../db/sqlite.js';
+import { findUserById } from '../db/repositories.js';
+import { verifyAuthToken, type AuthJwtClaims } from '../services/jwtService.js';
 
 export interface AuthenticatedRequest extends Request {
   user?: DemoUser;
+  authClaims?: AuthJwtClaims;
 }
 
 export async function requireAuth(
@@ -19,30 +21,30 @@ export async function requireAuth(
   }
 
   const token = header.slice('Bearer '.length).trim();
-  const db = await getDb();
-  const session = queryOne<{ user_id: string }>(
-    db,
-    'SELECT user_id FROM sessions WHERE token = ?',
-    [token]
-  );
-  if (!session) {
-    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid session token' });
+  let claims: AuthJwtClaims;
+  try {
+    claims = verifyAuthToken(token);
+  } catch {
+    res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid or expired JWT token' });
     return;
   }
 
-  const userRow = queryOne(db, 'SELECT * FROM users WHERE id = ?', [session.user_id]);
-  if (!userRow) {
+  const db = await getDb();
+  const user = findUserById(db, claims.sub);
+  if (!user) {
     res.status(401).json({ error: 'UNAUTHORIZED', message: 'User not found' });
     return;
   }
 
-  req.user = mapUserRow(userRow);
+  req.user = user;
+  req.authClaims = claims;
   next();
 }
 
 export function requireRole(...roles: UserRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    if (!req.user || !roles.includes(req.user.role)) {
+    const role = req.user?.role;
+    if (!role || !roles.includes(role) || (req.authClaims && req.authClaims.role !== role)) {
       res.status(403).json({
         error: 'FORBIDDEN',
         message: `Requires one of roles: ${roles.join(', ')}`,

@@ -14,6 +14,12 @@ export interface IpfsPutResult {
   storageBackend: IpfsStorageBackend;
 }
 
+export interface IpfsFetchResult {
+  bytes: Buffer;
+  sha256: string;
+  storageBackend: IpfsStorageBackend;
+}
+
 export class DualModeIpfsClient {
   constructor(
     private readonly kuboUrl = config.ipfsKuboUrl,
@@ -46,9 +52,9 @@ export class DualModeIpfsClient {
     // Primary: Try local Kubo (:5001)
     try {
       const form = new FormData();
-      form.append('file', new Blob([bytes]), fileName);
+      form.append('file', new Blob([new Uint8Array(bytes)]), fileName);
       const res = await fetch(
-        `${this.kuboUrl}/api/v0/add?cid-version=1&raw-leaves=true`,
+        `${this.kuboUrl}/api/v0/add?pin=true&cid-version=1&raw-leaves=true`,
         {
           method: 'POST',
           body: form,
@@ -58,7 +64,6 @@ export class DualModeIpfsClient {
       if (res.ok) {
         const json = (await res.json()) as { Hash?: string };
         if (json.Hash) {
-          // Also mirror locally for offline resilience
           this.writeLocalBlock(json.Hash, bytes);
           return {
             cid: json.Hash,
@@ -89,8 +94,9 @@ export class DualModeIpfsClient {
     fs.writeFileSync(path.join(this.blockstoreDir, safeCid), bytes);
   }
 
-  async downloadVerified(cid: string, expectedSha256: string): Promise<Buffer> {
+  async fetchRawAndHash(cid: string): Promise<IpfsFetchResult> {
     let bytes: Buffer | null = null;
+    let storageBackend: IpfsStorageBackend = 'LOCAL_BLOCKSTORE';
 
     // Try Kubo first
     try {
@@ -103,6 +109,7 @@ export class DualModeIpfsClient {
       );
       if (res.ok) {
         bytes = Buffer.from(await res.arrayBuffer());
+        storageBackend = 'KUBO';
       }
     } catch {
       // Fall back to local blockstore
@@ -115,15 +122,20 @@ export class DualModeIpfsClient {
         throw new Error(`IPFS block not found for CID ${cid}`);
       }
       bytes = fs.readFileSync(blockPath);
+      storageBackend = 'LOCAL_BLOCKSTORE';
     }
 
-    const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (actualSha256 !== expectedSha256) {
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    return { bytes, sha256, storageBackend };
+  }
+
+  async downloadVerified(cid: string, expectedSha256: string): Promise<Buffer> {
+    const { bytes, sha256 } = await this.fetchRawAndHash(cid);
+    if (sha256 !== expectedSha256) {
       throw new Error(
-        `BYTE_INTEGRITY_MISMATCH: expected ${expectedSha256}, got ${actualSha256}`
+        `BYTE_INTEGRITY_MISMATCH: expected ${expectedSha256}, got ${sha256}`
       );
     }
-
     return bytes;
   }
 }

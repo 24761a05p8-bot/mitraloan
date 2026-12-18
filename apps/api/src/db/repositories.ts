@@ -205,3 +205,143 @@ export function insertAuditEvent(db: Database, ev: AuditEvent): void {
     ]
   );
 }
+
+export interface OtpCodeRecord {
+  phoneNumber: string;
+  otpHash: string;
+  expiresAt: number;
+  attempts: number;
+  used: boolean;
+}
+
+export function upsertOtpCode(
+  db: Database,
+  phoneNumber: string,
+  otpHash: string,
+  expiresAt: number
+): void {
+  execSql(
+    db,
+    `INSERT INTO otp_codes (phone_number, otp, otp_hash, expires_at, attempts, used)
+     VALUES (?, '', ?, ?, 0, 0)
+     ON CONFLICT(phone_number) DO UPDATE SET
+       otp = '',
+       otp_hash = excluded.otp_hash,
+       expires_at = excluded.expires_at,
+       attempts = 0,
+       used = 0`,
+    [phoneNumber, otpHash, expiresAt]
+  );
+}
+
+export function getOtpCode(db: Database, phoneNumber: string): OtpCodeRecord | null {
+  const row = queryOne<{
+    phone_number: string;
+    otp_hash: string;
+    expires_at: number;
+    attempts: number;
+    used: number;
+  }>(
+    db,
+    'SELECT phone_number, otp_hash, expires_at, attempts, used FROM otp_codes WHERE phone_number = ?',
+    [phoneNumber]
+  );
+  if (!row) return null;
+  return {
+    phoneNumber: String(row.phone_number),
+    otpHash: String(row.otp_hash),
+    expiresAt: Number(row.expires_at),
+    attempts: Number(row.attempts ?? 0),
+    used: Boolean(row.used),
+  };
+}
+
+export function incrementOtpAttempts(db: Database, phoneNumber: string): void {
+  execSql(
+    db,
+    'UPDATE otp_codes SET attempts = attempts + 1 WHERE phone_number = ?',
+    [phoneNumber]
+  );
+}
+
+export function markOtpUsed(db: Database, phoneNumber: string): void {
+  execSql(
+    db,
+    'UPDATE otp_codes SET used = 1 WHERE phone_number = ?',
+    [phoneNumber]
+  );
+}
+
+export function findUserByPhone(db: Database, phoneNumber: string): DemoUser | null {
+  const row = queryOne(db, 'SELECT * FROM users WHERE phone_number = ?', [phoneNumber]);
+  return row ? mapUserRow(row) : null;
+}
+
+export function findUserById(db: Database, userId: string): DemoUser | null {
+  const row = queryOne(db, 'SELECT * FROM users WHERE id = ?', [userId]);
+  return row ? mapUserRow(row) : null;
+}
+
+export function insertUser(db: Database, user: DemoUser): void {
+  execSql(
+    db,
+    `INSERT INTO users (id, name, role, phone_number, kyc_status, synthetic_pan_ref, did, evm_address, hardhat_account_index, vc_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      user.id,
+      user.name,
+      user.role,
+      user.phoneNumber,
+      user.kycStatus,
+      user.syntheticPanRef,
+      user.did,
+      user.evmAddress,
+      user.hardhatAccountIndex,
+      user.vc ? JSON.stringify(user.vc) : null,
+      user.createdAt,
+      user.updatedAt,
+    ]
+  );
+}
+
+export function insertSession(db: Database, token: string, userId: string, createdAt: string): void {
+  execSql(
+    db,
+    'INSERT OR REPLACE INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)',
+    [token, userId, createdAt]
+  );
+}
+
+export function findDocumentByCid(db: Database, cid: string): DocumentRecord | null {
+  const row = queryOne(
+    db,
+    'SELECT * FROM documents WHERE cid = ? ORDER BY uploaded_at DESC LIMIT 1',
+    [cid]
+  );
+  return row ? mapDocumentRow(row) : null;
+}
+
+export function seedLoanProduct(db: Database, product: LoanProduct): void {
+  execSql(
+    db,
+    `INSERT INTO loan_products (id, name, description, min_amount, max_amount, annual_interest_rate_bps, min_tenure_months, max_tenure_months, active)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       description = excluded.description,
+       min_amount = excluded.min_amount,
+       max_amount = excluded.max_amount,
+       annual_interest_rate_bps = excluded.annual_interest_rate_bps`,
+    [
+      product.id,
+      product.name,
+      product.description,
+      product.minAmount,
+      product.maxAmount,
+      product.annualInterestRateBps,
+      product.minTenureMonths,
+      product.maxTenureMonths,
+      product.active ? 1 : 0,
+    ]
+  );
+}

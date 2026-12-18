@@ -29,11 +29,28 @@ import {
   computeGenericEventHash,
   computeImmutableApplicationHash,
 } from '../services/canonicalHash.js';
+import { detectRealPii } from '../services/piiGuard.js';
 import { ipfsClient } from '../services/ipfsClient.js';
 import { scoreLoanApplication } from '../services/mlClient.js';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const ALLOWED_UPLOAD_MIME_TYPES = new Set([
+  'application/pdf',
+  'text/plain',
+  'application/json',
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!ALLOWED_UPLOAD_MIME_TYPES.has(file.mimetype)) {
+      cb(new Error('UNSUPPORTED_MIME_TYPE: Only application/pdf, text/plain, and application/json are allowed.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
 
 const createLoanSchema = z.object({
   productId: z.string().min(1),
@@ -99,6 +116,19 @@ router.post('/', requireAuth, requireRole('BORROWER', 'ADMIN'), async (req: Auth
   }
   const product = mapProductRow(productRow);
   const { features, purpose } = parsed.data;
+
+  if (
+    features.requestedAmount < product.minAmount ||
+    features.requestedAmount > product.maxAmount ||
+    features.tenureMonths < product.minTenureMonths ||
+    features.tenureMonths > product.maxTenureMonths
+  ) {
+    res.status(400).json({
+      error: 'LOAN_OUT_OF_BOUNDS',
+      message: `Requested amount must be ${product.minAmount}-${product.maxAmount} and tenure ${product.minTenureMonths}-${product.maxTenureMonths} months for ${product.name}.`,
+    });
+    return;
+  }
 
   const now = new Date().toISOString();
   const loanId = `loan_${crypto.randomUUID().slice(0, 8)}`;
@@ -286,7 +316,8 @@ router.post('/', requireAuth, requireRole('BORROWER', 'ADMIN'), async (req: Auth
 
 router.get('/:id', async (req, res) => {
   const db = await getDb();
-  const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+  const loanId = String(req.params.id);
+  const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
   if (!loanRow) {
     res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
     return;
@@ -315,9 +346,17 @@ router.post(
       res.status(400).json({ error: 'FILE_REQUIRED', message: 'Multipart file field "file" is required' });
       return;
     }
+    if (detectRealPii(req.file.originalname)) {
+      res.status(400).json({
+        error: 'REAL_PII_BLOCKED',
+        message: 'Real Indian PAN or Aadhaar detected in uploaded filename.',
+      });
+      return;
+    }
 
     const db = await getDb();
-    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+    const loanId = String(req.params.id);
+    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
     if (!loanRow) {
       res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
       return;
@@ -430,14 +469,30 @@ router.post(
     }
 
     const db = await getDb();
-    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+    const loanId = String(req.params.id);
+    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
     if (!loanRow) {
       res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
       return;
     }
     const loan = mapLoanRow(loanRow);
     if (loan.status !== 'SUBMITTED' && loan.status !== 'SCORED') {
-      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: `Cannot decide loan in state ${loan.status}` });
+      const reason = `Cannot decide loan in state ${loan.status}`;
+      insertTransaction(db, {
+        id: `tx_${crypto.randomUUID().slice(0, 8)}`,
+        loanId: loan.id,
+        actorId: req.user.id,
+        actorAddress: req.user.evmAddress,
+        txType: parsed.data.decision === 'APPROVE' ? 'LOAN_APPROVE' : 'LOAN_REJECT',
+        status: 'FAILED',
+        txHash: null,
+        blockNumber: null,
+        amount: loan.totalDue,
+        errorName: 'InvalidLoanState',
+        errorReason: reason,
+        createdAt: new Date().toISOString(),
+      });
+      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: reason });
       return;
     }
 
@@ -501,14 +556,30 @@ router.post(
   async (req: AuthenticatedRequest, res) => {
     if (!req.user) return;
     const db = await getDb();
-    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+    const loanId = String(req.params.id);
+    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
     if (!loanRow) {
       res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
       return;
     }
     const loan = mapLoanRow(loanRow);
     if (loan.status !== 'APPROVED') {
-      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: `Loan must be APPROVED before disbursement (current: ${loan.status})` });
+      const reason = `Loan must be APPROVED before disbursement (current: ${loan.status})`;
+      insertTransaction(db, {
+        id: `tx_${crypto.randomUUID().slice(0, 8)}`,
+        loanId: loan.id,
+        actorId: req.user.id,
+        actorAddress: req.user.evmAddress,
+        txType: 'LOAN_DISBURSE',
+        status: 'FAILED',
+        txHash: null,
+        blockNumber: null,
+        amount: loan.requestedAmount,
+        errorName: 'InvalidLoanState',
+        errorReason: reason,
+        createdAt: new Date().toISOString(),
+      });
+      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: reason });
       return;
     }
 
@@ -575,22 +646,60 @@ router.post(
     }
 
     const db = await getDb();
-    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+    const loanId = String(req.params.id);
+    const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
     if (!loanRow) {
       res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
       return;
     }
     const loan = mapLoanRow(loanRow);
+    if (req.user.role === 'BORROWER' && loan.borrowerId !== req.user.id) {
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Borrowers can only repay their own loans',
+      });
+      return;
+    }
     if (loan.status !== 'DISBURSED' && loan.status !== 'REPAYING') {
-      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: `Cannot repay loan in state ${loan.status}` });
+      const reason = `Cannot repay loan in state ${loan.status}`;
+      insertTransaction(db, {
+        id: `tx_${crypto.randomUUID().slice(0, 8)}`,
+        loanId: loan.id,
+        actorId: req.user.id,
+        actorAddress: req.user.evmAddress,
+        txType: 'LOAN_REPAY',
+        status: 'FAILED',
+        txHash: null,
+        blockNumber: null,
+        amount: parsed.data.amount,
+        errorName: 'InvalidLoanState',
+        errorReason: reason,
+        createdAt: new Date().toISOString(),
+      });
+      res.status(409).json({ error: 'INVALID_LOAN_STATE', message: reason });
       return;
     }
 
     const remainingDue = loan.totalDue - loan.totalRepaid;
     if (parsed.data.amount > remainingDue) {
+      const reason = `Repayment ${parsed.data.amount} exceeds remaining due ${remainingDue}`;
+      insertTransaction(db, {
+        id: `tx_${crypto.randomUUID().slice(0, 8)}`,
+        loanId: loan.id,
+        actorId: req.user.id,
+        actorAddress: req.user.evmAddress,
+        txType: 'LOAN_REPAY',
+        status: 'FAILED',
+        txHash: null,
+        blockNumber: null,
+        amount: parsed.data.amount,
+        errorName: 'OverRepayment',
+        errorReason: reason,
+        createdAt: new Date().toISOString(),
+      });
       res.status(409).json({
         error: 'OVER_REPAYMENT',
-        message: `Repayment ${parsed.data.amount} exceeds remaining due ${remainingDue}`,
+        message: reason,
       });
       return;
     }
@@ -657,7 +766,8 @@ router.post('/:id/simulate-invalid-action', requireAuth, async (req: Authenticat
   }
 
   const db = await getDb();
-  const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [req.params.id]);
+  const loanId = String(req.params.id);
+  const loanRow = queryOne(db, 'SELECT * FROM loans WHERE id = ?', [loanId]);
   if (!loanRow) {
     res.status(404).json({ error: 'LOAN_NOT_FOUND', message: 'Loan not found' });
     return;

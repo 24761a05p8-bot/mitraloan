@@ -5,10 +5,18 @@ import type {
   VerificationStatus,
 } from '@mitraloan/shared';
 import { execSql, getDb, queryAll, queryOne } from '../db/sqlite.js';
-import { mapAuditRow, mapLoanRow } from '../db/repositories.js';
+import { mapAuditRow, mapLoanRow, mapTransactionRow } from '../db/repositories.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recomputeAuditEventHash } from '../services/canonicalHash.js';
 
 const router = Router();
+
+router.get('/logs', requireAuth, requireRole('AUDITOR', 'ADMIN'), async (_req, res) => {
+  const db = await getDb();
+  const auditEvents = queryAll(db, 'SELECT * FROM audit_events ORDER BY timestamp DESC').map(mapAuditRow);
+  const transactions = queryAll(db, 'SELECT * FROM transactions ORDER BY created_at DESC').map(mapTransactionRow);
+  res.json({ auditEvents, transactions });
+});
 
 router.get('/loans/:id/verify', async (req, res) => {
   const db = await getDb();

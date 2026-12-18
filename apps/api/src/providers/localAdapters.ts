@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { detectRealPii } from '../services/piiGuard.js';
 import type {
   KycProvider,
   KycVerifyResult,
@@ -8,8 +9,6 @@ import type {
   SmsSendResult,
 } from './interfaces.js';
 
-const REAL_PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]$/i;
-const REAL_AADHAAR_REGEX = /^\d{4}\s?\d{4}\s?\d{4}$/;
 const DEMO_PAN_PASS_REGEX = /^DEMO-PAN-[A-Z0-9]{4,}$/i;
 
 export class RealPiiBlockedError extends Error {
@@ -47,7 +46,7 @@ export class SimulatedKycProvider implements KycProvider {
   async verifySyntheticPan(rawRef: string): Promise<KycVerifyResult> {
     const ref = rawRef.trim().toUpperCase();
 
-    if (REAL_PAN_REGEX.test(ref) || REAL_AADHAAR_REGEX.test(ref)) {
+    if (detectRealPii(rawRef) || detectRealPii(ref)) {
       throw new RealPiiBlockedError(
         'Real Indian PAN or Aadhaar numbers are strictly blocked in demo mode. Use synthetic token DEMO-PAN-XXXX.'
       );

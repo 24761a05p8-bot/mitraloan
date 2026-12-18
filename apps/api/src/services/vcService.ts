@@ -85,6 +85,54 @@ export function verifyVerifiableCredential(vc: VerifiableCredential): {
   reason?: string;
 } {
   try {
+    if (
+      !vc ||
+      !Array.isArray(vc['@context']) ||
+      !vc.id ||
+      !Array.isArray(vc.type) ||
+      !vc.issuanceDate ||
+      !vc.credentialSubject ||
+      !vc.proof?.proofValue
+    ) {
+      return {
+        valid: false,
+        issuer: vc?.issuer ?? 'unknown',
+        subjectDid: vc?.credentialSubject?.id ?? 'unknown',
+        role: vc?.credentialSubject?.role ?? 'BORROWER',
+        reason: 'Missing required Verifiable Credential fields',
+      };
+    }
+
+    if (vc.issuer !== ISSUER_DID) {
+      return {
+        valid: false,
+        issuer: vc.issuer,
+        subjectDid: vc.credentialSubject.id,
+        role: vc.credentialSubject.role,
+        reason: `Untrusted VC issuer: ${vc.issuer}`,
+      };
+    }
+
+    if (vc.proof.type !== 'Ed25519Signature2020') {
+      return {
+        valid: false,
+        issuer: vc.issuer,
+        subjectDid: vc.credentialSubject.id,
+        role: vc.credentialSubject.role,
+        reason: `Unsupported proof type: ${vc.proof.type}`,
+      };
+    }
+
+    if (vc.expirationDate && Date.parse(vc.expirationDate) < Date.now()) {
+      return {
+        valid: false,
+        issuer: vc.issuer,
+        subjectDid: vc.credentialSubject.id,
+        role: vc.credentialSubject.role,
+        reason: 'Verifiable Credential has expired',
+      };
+    }
+
     const { publicKeyPem } = getIssuerKeys();
     const unsignedDoc = {
       '@context': vc['@context'],
@@ -98,7 +146,7 @@ export function verifyVerifiableCredential(vc: VerifiableCredential): {
 
     const payloadBytes = Buffer.from(canonicalStringify(unsignedDoc), 'utf8');
     const sigBytes = Buffer.from(vc.proof.proofValue, 'base64url');
-    const valid = crypto.verify(null, payloadBytes, publicKeyPem, sigBytes);
+    const valid = sigBytes.length === 64 && crypto.verify(null, payloadBytes, publicKeyPem, sigBytes);
 
     return {
       valid,
