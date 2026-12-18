@@ -36,6 +36,14 @@ export async function requireAuth(
     return;
   }
 
+  if (user.accountStatus === 'REVOKED') {
+    res.status(403).json({
+      error: 'ACCOUNT_REVOKED',
+      message: 'This account has been deactivated by an administrator.',
+    });
+    return;
+  }
+
   req.user = user;
   req.authClaims = claims;
   next();

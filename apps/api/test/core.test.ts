@@ -23,6 +23,10 @@ import {
   maskPan,
   OfficialPanKycProvider,
 } from '../src/providers/officialKycProvider.js';
+import {
+  AndroidGatewaySmsProvider,
+  normalizeIndianE164,
+} from '../src/providers/androidGatewaySmsProvider.js';
 import { TwilioSmsProvider } from '../src/providers/twilioSmsProvider.js';
 import { computeImmutableApplicationHash } from '../src/services/canonicalHash.js';
 import {
@@ -40,6 +44,11 @@ async function startTestServer(): Promise<{
   tmpDir: string;
   close: () => Promise<void>;
 }> {
+  // Isolate tests from live LAN/cloud SMS & KYC credentials in local .env
+  process.env.SMS_PROVIDER = 'local';
+  process.env.OTP_PROVIDER = 'local';
+  process.env.KYC_PROVIDER = 'local';
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mitraloan-api-test-'));
   const dbPath = path.join(tmpDir, 'test.db');
   resetDbForTests(dbPath);
@@ -817,5 +826,388 @@ test('Integration: Firebase Phone Auth /api/auth/firebase-login & role normaliza
   } finally {
     setFirebaseTokenVerifierForTests(null);
     await srv.close();
+  }
+});
+
+test('Integration: 3-step borrower onboarding, masked PAN storage, password login, and Admin account revocation', async () => {
+  const srv = await startTestServer();
+  try {
+    // 1. Check availability
+    const availRes = await fetch(`${srv.baseUrl}/api/auth/check-availability`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'rohan.kulkarni',
+        phoneNumber: '9855555551',
+        email: 'rohan@mitraloan.in',
+      }),
+    });
+    assert.equal(availRes.status, 200);
+    assert.equal(((await availRes.json()) as { available: boolean }).available, true);
+
+    // 2. Mobile OTP verification (Step 2)
+    const { auth: borrowerOtpAuth } = await loginDemoUser(
+      srv.baseUrl,
+      '9855555551',
+      'BORROWER',
+      'Rohan Kulkarni'
+    );
+
+    // 3. Register borrower profile with standard-format PAN (must NOT be blocked by piiGuard)
+    // First reject underage DOB
+    const underageRes = await fetch(`${srv.baseUrl}/api/auth/register-borrower`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerOtpAuth.token}`,
+      },
+      body: JSON.stringify({
+        fullName: 'Rohan Kulkarni',
+        dob: '2015-05-01',
+        email: 'rohan@mitraloan.in',
+        address: '42 MG Road, Pune, Maharashtra 411001',
+        pan: 'ABCPS1234K',
+        username: 'rohan.kulkarni',
+        password: 'StrongPassword#1',
+      }),
+    });
+    assert.equal(underageRes.status, 400);
+    assert.equal(((await underageRes.json()) as { error: string }).error, 'UNDERAGE_BORROWER');
+
+    // Valid 18+ registration succeeds and masks PAN
+    const regRes = await fetch(`${srv.baseUrl}/api/auth/register-borrower`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerOtpAuth.token}`,
+      },
+      body: JSON.stringify({
+        fullName: 'Rohan Kulkarni',
+        dob: '1994-05-12',
+        email: 'rohan@mitraloan.in',
+        address: '42 MG Road, Pune, Maharashtra 411001',
+        pan: 'ABCPK1234K',
+        username: 'rohan.kulkarni',
+        password: 'StrongPassword#1',
+      }),
+    });
+    assert.equal(regRes.status, 200);
+    const regBody = (await regRes.json()) as {
+      registered: boolean;
+      maskedPan: string;
+      accountCode: string;
+      user: { maskedPan: string; passwordHash?: string; panHash?: string; accountStatus: string };
+    };
+    assert.equal(regBody.registered, true);
+    assert.equal(regBody.maskedPan, 'XXXXX1234K');
+    assert.equal(regBody.user.maskedPan, 'XXXXX1234K');
+    assert.equal(regBody.user.passwordHash, undefined);
+    assert.equal(regBody.user.panHash, undefined);
+    assert.equal(regBody.user.accountStatus, 'ACTIVE');
+    assert.match(regBody.accountCode, /^ML-\d{6}$/);
+
+    // 4a. PAN 5th-character name mismatch returns HTTP 422
+    const mismatchRes = await fetch(`${srv.baseUrl}/api/identity/kyc/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerOtpAuth.token}`,
+      },
+      body: JSON.stringify({ pan: 'ABCPS1234K', fullName: 'Rohan Kulkarni' }),
+    });
+    assert.equal(mismatchRes.status, 422);
+    const mismatchBody = (await mismatchRes.json()) as {
+      verified: boolean;
+      error: string;
+      message: string;
+    };
+    assert.equal(mismatchBody.verified, false);
+    assert.equal(mismatchBody.error, 'PAN_NAME_MISMATCH');
+    assert.equal(
+      mismatchBody.message,
+      'PAN holder name mismatch: 5th character does not match applicant name'
+    );
+
+    // 4b. Matching PAN & KYC verification issues Ed25519 VC under mitraloan-trust-authority
+    const kycRes = await fetch(`${srv.baseUrl}/api/identity/kyc/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${borrowerOtpAuth.token}`,
+      },
+      body: JSON.stringify({ pan: 'ABCPK1234K', fullName: 'Rohan Kulkarni' }),
+    });
+    assert.equal(kycRes.status, 200);
+    const kycBody = (await kycRes.json()) as {
+      verified: boolean;
+      kycStatus: string;
+      kycStatusLabel: string;
+      maskedPan: string;
+      registeredName: string;
+      message: string;
+      vc: VerifiableCredential;
+      user: { panVerified: boolean; mobileVerified: boolean; id: string };
+    };
+    assert.equal(kycBody.verified, true);
+    assert.equal(kycBody.kycStatus, 'VERIFIED');
+    assert.equal(kycBody.kycStatusLabel, 'Verified · Name Match');
+    assert.equal(kycBody.maskedPan, 'XXXXX1234K');
+    assert.equal(kycBody.registeredName, 'Rohan Kulkarni');
+    assert.equal(
+      kycBody.message,
+      'PAN & KYC verified (XXXXX1234K). Signed Ed25519 Verifiable Credential issued.'
+    );
+    assert.equal(kycBody.vc.issuer, 'did:mitraloan:issuer:mitraloan-trust-authority');
+    assert.equal(kycBody.user.panVerified, true);
+    assert.equal(kycBody.user.mobileVerified, true);
+    assert.equal(verifyVerifiableCredential(kycBody.vc).valid, true);
+
+    // 4c. Account-level KYC document upload works without any loanId
+    const idProofForm = new FormData();
+    idProofForm.append(
+      'file',
+      new Blob([Buffer.from('KYC Identity Proof Summary', 'utf8')], { type: 'text/plain' }),
+      'kyc-proof.txt'
+    );
+    const acctUploadRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${borrowerOtpAuth.token}` },
+      body: idProofForm,
+    });
+    assert.equal(acctUploadRes.status, 201);
+    const acctUpload = (await acctUploadRes.json()) as {
+      document: { loanId: string; cid: string };
+    };
+    assert.equal(acctUpload.document.loanId, `kyc_${kycBody.user.id}`);
+    assert.ok(acctUpload.document.cid.startsWith('bafk'));
+
+    const acctDocsListRes = await fetch(`${srv.baseUrl}/api/documents/account/me`, {
+      headers: { Authorization: `Bearer ${borrowerOtpAuth.token}` },
+    });
+    assert.equal(acctDocsListRes.status, 200);
+    const acctDocsList = (await acctDocsListRes.json()) as {
+      documents: Array<{ cid: string }>;
+    };
+    assert.ok(acctDocsList.documents.some((d) => d.cid === acctUpload.document.cid));
+
+    // Verify GET /api/documents/:cid/file inline + attachment + X-IPFS-SHA256-Verified: true
+    const inlineFileRes = await fetch(`${srv.baseUrl}/api/documents/${acctUpload.document.cid}/file`, {
+      headers: { Authorization: `Bearer ${borrowerOtpAuth.token}` },
+    });
+    assert.equal(inlineFileRes.status, 200);
+    assert.equal(inlineFileRes.headers.get('x-ipfs-sha256-verified'), 'true');
+    assert.match(inlineFileRes.headers.get('content-disposition') ?? '', /^inline;/i);
+    assert.equal(await inlineFileRes.text(), 'KYC Identity Proof Summary');
+
+    const dlFileRes = await fetch(
+      `${srv.baseUrl}/api/documents/${acctUpload.document.cid}/file?download=1`,
+      { headers: { Authorization: `Bearer ${borrowerOtpAuth.token}` } }
+    );
+    assert.equal(dlFileRes.status, 200);
+    assert.equal(dlFileRes.headers.get('x-ipfs-sha256-verified'), 'true');
+    assert.match(dlFileRes.headers.get('content-disposition') ?? '', /^attachment;/i);
+    assert.equal(await dlFileRes.text(), 'KYC Identity Proof Summary');
+
+    // Clean up test blockstore file
+    const acctBlockFile = path.join(config.ipfsBlockstoreDir, path.basename(acctUpload.document.cid));
+    if (fs.existsSync(acctBlockFile)) {
+      fs.writeFileSync(acctBlockFile, Buffer.from('TAMPERED_KYC_BYTES', 'utf8'));
+      const tamperedFileRes = await fetch(
+        `${srv.baseUrl}/api/documents/${acctUpload.document.cid}/file`,
+        { headers: { Authorization: `Bearer ${borrowerOtpAuth.token}` } }
+      );
+      assert.equal(tamperedFileRes.status, 409);
+      assert.equal(((await tamperedFileRes.json()) as { error: string }).error, 'INTEGRITY_MISMATCH');
+      fs.rmSync(acctBlockFile, { force: true });
+    }
+
+    // 5. Username + password login works (and wrong password fails with 401)
+    const badPwRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'rohan.kulkarni', password: 'WrongPassword' }),
+    });
+    assert.equal(badPwRes.status, 401);
+
+    const pwLoginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'rohan.kulkarni', password: 'StrongPassword#1' }),
+    });
+    assert.equal(pwLoginRes.status, 200);
+    const pwBody = (await pwLoginRes.json()) as { token: string; user: { id: string; username: string } };
+    assert.equal(pwBody.user.username, 'rohan.kulkarni');
+
+    // 6. Admin accounts RBAC & revocation enforcement
+    const admin = (await loginDemoUser(srv.baseUrl, '9855555552', 'ADMIN', 'Vikram Deshmukh')).auth;
+
+    const borrowerAdminCheck = await fetch(`${srv.baseUrl}/api/admin/accounts`, {
+      headers: { Authorization: `Bearer ${pwBody.token}` },
+    });
+    assert.equal(borrowerAdminCheck.status, 403);
+
+    const accountsRes = await fetch(`${srv.baseUrl}/api/admin/accounts`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    assert.equal(accountsRes.status, 200);
+    const accountsBody = (await accountsRes.json()) as {
+      accounts: Array<{ id: string; signInMethod: string; accountStatus: string; maskedPan?: string }>;
+    };
+    const rohanAcct = accountsBody.accounts.find((a) => a.id === pwBody.user.id);
+    assert.ok(rohanAcct);
+    assert.equal(rohanAcct.signInMethod, 'Password + OTP');
+    assert.equal(rohanAcct.accountStatus, 'ACTIVE');
+    assert.equal(rohanAcct.maskedPan, 'XXXXX1234K');
+
+    // Self-deactivation blocked
+    const selfRevoke = await fetch(`${srv.baseUrl}/api/admin/accounts/${admin.user.id}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin.token}`,
+      },
+      body: JSON.stringify({ status: 'REVOKED' }),
+    });
+    assert.equal(selfRevoke.status, 400);
+
+    // Revoke borrower -> existing token + password login + OTP login return 403 ACCOUNT_REVOKED
+    const revokeRes = await fetch(`${srv.baseUrl}/api/admin/accounts/${pwBody.user.id}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin.token}`,
+      },
+      body: JSON.stringify({ status: 'REVOKED' }),
+    });
+    assert.equal(revokeRes.status, 200);
+
+    const revokedMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${pwBody.token}` },
+    });
+    assert.equal(revokedMe.status, 403);
+    assert.equal(((await revokedMe.json()) as { error: string }).error, 'ACCOUNT_REVOKED');
+
+    const revokedLogin = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'rohan.kulkarni', password: 'StrongPassword#1' }),
+    });
+    assert.equal(revokedLogin.status, 403);
+    assert.equal(((await revokedLogin.json()) as { error: string }).error, 'ACCOUNT_REVOKED');
+
+    // Reactivate borrower -> access restored
+    const reactivateRes = await fetch(`${srv.baseUrl}/api/admin/accounts/${pwBody.user.id}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin.token}`,
+      },
+      body: JSON.stringify({ status: 'ACTIVE' }),
+    });
+    assert.equal(reactivateRes.status, 200);
+
+    const restoredMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${pwBody.token}` },
+    });
+    assert.equal(restoredMe.status, 200);
+
+    // Verify plaintext PAN is NOT stored in SQLite file
+    const dbFileBytes = fs.readFileSync(path.join(srv.tmpDir, 'test.db')).toString('latin1');
+    assert.equal(dbFileBytes.includes('ABCPK1234K'), false);
+    assert.equal(dbFileBytes.includes('ABCPS1234K'), false);
+    assert.equal(dbFileBytes.includes('StrongPassword#1'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Unit: AndroidGatewaySmsProvider Basic Auth, /messages -> /message 404 fallback, and local fallback', async () => {
+  assert.equal(normalizeIndianE164('9876543210'), '+919876543210');
+  assert.equal(normalizeIndianE164('+91 98765-43210'), '+919876543210');
+  assert.equal(normalizeIndianE164('09876543210'), '+919876543210');
+
+  const selected = getSmsProvider({
+    otpProvider: 'local',
+    smsProvider: 'android_gateway',
+    androidSmsUrl: 'http://192.168.1.50:8080',
+    androidSmsUser: 'sms',
+    androidSmsPassword: 'secret',
+    twilioAccountSid: '',
+    twilioAuthToken: '',
+    twilioFrom: '',
+    kycProvider: 'local',
+    kycApiBaseUrl: '',
+    kycApiKey: '',
+    kycApiSecret: '',
+  });
+  assert.equal(selected.name, 'android-sms-gateway');
+
+  const origFetch = globalThis.fetch;
+  try {
+    const calls: Array<{ url: string; auth: string | null; body: unknown }> = [];
+
+    // 1. /messages succeeds with Basic Auth and normalized +91 payload
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        auth: headers.get('Authorization'),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(JSON.stringify({ id: 'msg_1' }), { status: 202 });
+    }) as typeof fetch;
+
+    const gw = new AndroidGatewaySmsProvider({
+      baseUrl: 'http://192.168.1.50:8080/',
+      username: 'sms',
+      password: 'secret',
+    });
+    const okRes = await gw.sendOtp('9876543210', '482910');
+    assert.equal(okRes.sent, true);
+    assert.equal(okRes.provider, 'android-sms-gateway');
+    assert.equal(okRes.phoneNumber, '9876543210');
+    assert.equal(okRes.demoOtp, undefined);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.url, 'http://192.168.1.50:8080/messages');
+    assert.equal(
+      calls[0]?.auth,
+      `Basic ${Buffer.from('sms:secret', 'utf8').toString('base64')}`
+    );
+    assert.deepEqual(calls[0]?.body, {
+      textMessage: { text: 'Your MitraLoan OTP is 482910. Valid for 5 minutes.' },
+      phoneNumbers: ['+919876543210'],
+    });
+
+    // 2. 404 on /messages falls back to /message
+    calls.length = 0;
+    globalThis.fetch = (async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push({ url, auth: null, body: null });
+      if (url.endsWith('/messages')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(JSON.stringify({ id: 'msg_2' }), { status: 202 });
+    }) as typeof fetch;
+
+    const fallbackEndpointRes = await gw.sendOtp('9876543210', '112233');
+    assert.equal(fallbackEndpointRes.sent, true);
+    assert.equal(fallbackEndpointRes.provider, 'android-sms-gateway');
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['http://192.168.1.50:8080/messages', 'http://192.168.1.50:8080/message']
+    );
+
+    // 3. Unreachable gateway falls back cleanly to local OTP adapter
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+
+    const offlineRes = await gw.sendOtp('9876543210', '778899');
+    assert.equal(offlineRes.sent, true);
+    assert.equal(offlineRes.provider, 'simulated-local-sms');
+    assert.equal(offlineRes.demoOtp, '778899');
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

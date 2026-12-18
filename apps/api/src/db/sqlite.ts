@@ -20,6 +20,18 @@ CREATE TABLE IF NOT EXISTS users (
   evm_address TEXT NOT NULL UNIQUE,
   hardhat_account_index INTEGER NOT NULL UNIQUE,
   vc_json TEXT,
+  full_name TEXT,
+  dob TEXT,
+  email TEXT,
+  address TEXT,
+  masked_pan TEXT,
+  pan_hash TEXT,
+  username TEXT,
+  password_hash TEXT,
+  account_code TEXT,
+  account_status TEXT NOT NULL DEFAULT 'ACTIVE',
+  mobile_verified INTEGER NOT NULL DEFAULT 0,
+  pan_verified INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -150,17 +162,44 @@ async function getSqlModule(): Promise<SqlJsStatic> {
 }
 
 function ensureSchemaMigrations(db: Database): void {
-  const cols = queryAll<{ name: string }>(db, 'PRAGMA table_info(otp_codes)');
-  const names = new Set(cols.map((c) => String(c.name)));
-  if (!names.has('otp_hash')) {
+  const otpCols = queryAll<{ name: string }>(db, 'PRAGMA table_info(otp_codes)');
+  const otpNames = new Set(otpCols.map((c) => String(c.name)));
+  if (!otpNames.has('otp_hash')) {
     db.run("ALTER TABLE otp_codes ADD COLUMN otp_hash TEXT NOT NULL DEFAULT ''");
   }
-  if (!names.has('attempts')) {
+  if (!otpNames.has('attempts')) {
     db.run('ALTER TABLE otp_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
   }
-  if (!names.has('used')) {
+  if (!otpNames.has('used')) {
     db.run('ALTER TABLE otp_codes ADD COLUMN used INTEGER NOT NULL DEFAULT 0');
   }
+
+  const userCols = queryAll<{ name: string }>(db, 'PRAGMA table_info(users)');
+  const userNames = new Set(userCols.map((c) => String(c.name)));
+  const userMigrations: Array<[string, string]> = [
+    ['full_name', 'TEXT'],
+    ['dob', 'TEXT'],
+    ['email', 'TEXT'],
+    ['address', 'TEXT'],
+    ['masked_pan', 'TEXT'],
+    ['pan_hash', 'TEXT'],
+    ['username', 'TEXT'],
+    ['password_hash', 'TEXT'],
+    ['account_code', 'TEXT'],
+    ['account_status', "TEXT NOT NULL DEFAULT 'ACTIVE'"],
+    ['mobile_verified', 'INTEGER NOT NULL DEFAULT 0'],
+    ['pan_verified', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, def] of userMigrations) {
+    if (!userNames.has(col)) {
+      db.run(`ALTER TABLE users ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  // Idempotent unique index on non-null usernames
+  db.run(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(lower(username)) WHERE username IS NOT NULL AND username != ''"
+  );
 }
 
 export async function getDb(dbPath = activeDbPath): Promise<Database> {

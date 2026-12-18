@@ -12,12 +12,12 @@ import type {
 } from '@mitraloan/shared';
 import { ApiError, apiClient, formatINR, shortHash, type KycConfigResponse } from '../lib/api';
 import { AiWaterfallChart } from './AiWaterfallChart';
+import { DocumentRow } from './DocumentRow';
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
   EyeIcon,
   EyeOffIcon,
-  FileTextIcon,
   RefreshIcon,
   ShieldCheckIcon,
   UploadIcon,
@@ -83,14 +83,19 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
 
   // KYC State
   const [kycConfig, setKycConfig] = useState<KycConfigResponse | null>(null);
-  const [fullNameInput, setFullNameInput] = useState(user.name);
-  const [panInput, setPanInput] = useState(user.syntheticPanRef ?? 'DEMO-PAN-1001');
-  const [kycRegisteredName, setKycRegisteredName] = useState<string | null>(null);
-  const [kycNameMatch, setKycNameMatch] = useState<boolean | null>(null);
+  const [fullNameInput, setFullNameInput] = useState(user.fullName || user.name);
+  const [panInput, setPanInput] = useState(user.maskedPan ?? user.syntheticPanRef ?? '');
+  const [kycRegisteredName, setKycRegisteredName] = useState<string | null>(
+    user.kycStatus === 'VERIFIED' ? user.fullName || user.name : null
+  );
+  const [kycNameMatch, setKycNameMatch] = useState<boolean | null>(
+    user.kycStatus === 'VERIFIED' ? true : null
+  );
   const [kycBusy, setKycBusy] = useState(false);
   const [kycAlert, setKycAlert] = useState<{ type: 'error' | 'success' | 'warn'; text: string } | null>(null);
-  const [kycDocLoanId, setKycDocLoanId] = useState('');
+  const [kycDocLoanId, setKycDocLoanId] = useState('ACCOUNT_KYC');
   const [kycDocFile, setKycDocFile] = useState<File | null>(null);
+  const [accountDocs, setAccountDocs] = useState<DocumentRecord[]>([]);
   const [uploadingDoc, setUploadingDoc] = useState(false);
 
   // Apply Form State
@@ -101,7 +106,6 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
   const [monthlyIncome, setMonthlyIncome] = useState(72000);
   const [monthlyExpenses, setMonthlyExpenses] = useState(32000);
   const [existingDebtObligations, setExistingDebtObligations] = useState(5000);
-  const [businessVintageMonths, setBusinessVintageMonths] = useState(30);
   const [avgMonthlyDigitalTxnVolume, setAvgMonthlyDigitalTxnVolume] = useState(55000);
   const [pastOnTimeRepaymentRatio, setPastOnTimeRepaymentRatio] = useState(0.94);
   const [applyFile, setApplyFile] = useState<File | null>(null);
@@ -128,18 +132,17 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
   const loadBorrowerData = useCallback(async () => {
     setLoading(true);
     try {
-      const [prodRes, loanRes, kycCfg] = await Promise.all([
+      const [prodRes, loanRes, kycCfg, acctDocsRes] = await Promise.all([
         apiClient.listProducts(),
         apiClient.listLoans({ borrowerId: user.id }),
         apiClient.getKycConfig().catch(() => null),
+        apiClient.listAccountDocuments(token).catch(() => ({ documents: [] as DocumentRecord[] })),
       ]);
       setProducts(prodRes.products);
       setLoans(loanRes.loans);
+      setAccountDocs(acctDocsRes.documents);
       if (kycCfg) {
         setKycConfig(kycCfg);
-        if (kycCfg.liveApi && !user.syntheticPanRef) {
-          setPanInput((prev) => (prev === 'DEMO-PAN-1001' ? '' : prev));
-        }
       }
 
       const firstProd = prodRes.products[0];
@@ -153,9 +156,6 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
       const targetLoanId = selectedLoanIdRef.current || loanRes.loans[0]?.id || '';
       if (targetLoanId) {
         setSelectedLoanId(targetLoanId);
-        if (!kycDocLoanIdRef.current) {
-          setKycDocLoanId(targetLoanId);
-        }
         const detail = await apiClient.getLoanDetail(targetLoanId);
         setSelectedDetail(detail);
       } else {
@@ -167,7 +167,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [user.id, user.syntheticPanRef]);
+  }, [token, user.id, user.syntheticPanRef]);
 
   useEffect(() => {
     void loadBorrowerData();
@@ -234,16 +234,16 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
     setKycAlert(null);
     setKycBusy(true);
     try {
-      const res = await apiClient.verifyKyc(token, panInput, fullNameInput);
+      const res = await apiClient.verifyOnboardingKyc(token, panInput, fullNameInput);
       const refreshed = await apiClient.me(token);
       onUserUpdated(refreshed.user);
-      setPanInput(res.syntheticPanRef);
+      setPanInput(res.maskedPan);
       setKycRegisteredName(res.registeredName ?? null);
       setKycNameMatch(res.nameMatch ?? null);
       if (res.verified) {
         setKycAlert({
           type: 'success',
-          text: `eKYC verified (${res.syntheticPanRef}) via ${res.provider ?? 'eKYC adapter'}. Fresh Digital Verifiable Credential issued.`,
+          text: `PAN & KYC verified (${res.maskedPan}). Signed Ed25519 Verifiable Credential issued.`,
         });
       } else {
         setKycAlert({
@@ -270,17 +270,22 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
 
   const handleStandaloneUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!kycDocLoanId || !kycDocFile) return;
+    if (!kycDocFile) return;
     setErrorBanner(null);
     setSuccessBanner(null);
     setUploadingDoc(true);
     try {
-      const res = await apiClient.uploadDocument(token, kycDocLoanId, kycDocFile);
+      const res = await apiClient.uploadDocumentDirect(token, kycDocFile, kycDocLoanId);
       setSuccessBanner(
-        `Document pinned to ${res.document.storageBackend}: CID ${res.document.cid}`
+        `Document pinned to IPFS (${res.document.storageBackend}): CID ${res.document.cid}`
       );
       setKycDocFile(null);
-      await handleSelectLoan(kycDocLoanId);
+      if (kycDocLoanId === 'ACCOUNT_KYC') {
+        const acctDocsRes = await apiClient.listAccountDocuments(token);
+        setAccountDocs(acctDocsRes.documents);
+      } else {
+        await handleSelectLoan(kycDocLoanId);
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Document upload failed.');
     } finally {
@@ -302,7 +307,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
       existingDebtObligations,
       requestedAmount,
       tenureMonths,
-      businessVintageMonths,
+      businessVintageMonths: 24,
       avgMonthlyDigitalTxnVolume,
       pastOnTimeRepaymentRatio,
     };
@@ -601,7 +606,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                   {user.kycStatus}
                 </span>
                 <span className="text-xs font-medium text-[#64748B]">
-                  ({user.syntheticPanRef ?? 'No token'})
+                  ({user.maskedPan ?? user.syntheticPanRef ?? 'Pending'})
                 </span>
               </div>
             </div>
@@ -621,18 +626,12 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 </h2>
                 <p className="mt-0.5 text-xs text-[#64748B]">
                   {kycConfig?.liveApi
-                    ? 'Live PAN verification enabled: raw PAN is masked to XXXXX1234X before persistence.'
-                    : 'Sandbox eKYC active: synthetic tokens validated and real PII strictly blocked.'}
+                    ? 'Live PAN verification enabled: raw PAN is masked and salted-hashed before persistence.'
+                    : 'Standard PAN verification enabled: only masked PAN and salted SHA-256 hash are stored.'}
                 </p>
               </div>
-              <span
-                className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                  kycConfig?.liveApi
-                    ? 'bg-[#ECFDF5] text-[#10B981]'
-                    : 'border border-[#E2E8F0] bg-[#F8FAFC] text-[#1B4B9C]'
-                }`}
-              >
-                {kycConfig?.liveApi ? 'Live PAN API' : 'Sandbox eKYC'}
+              <span className="rounded-full bg-[#ECFDF5] px-3 py-1 text-xs font-semibold text-[#10B981]">
+                {kycConfig?.liveApi ? 'Live PAN API' : 'KYC Verified Flow'}
               </span>
             </div>
 
@@ -645,12 +644,14 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 },
                 {
                   num: '2',
-                  label: 'Live Match & IPFS Document',
-                  done: Boolean(selectedDetail && selectedDetail.documents.length > 0),
+                  label: 'Verification Status & ID Proof',
+                  done:
+                    accountDocs.length > 0 ||
+                    Boolean(selectedDetail && selectedDetail.documents.length > 0),
                 },
                 {
                   num: '3',
-                  label: 'Signed Digital Credential',
+                  label: 'Digital Identity Credential',
                   done: Boolean(user.vc && user.kycStatus === 'VERIFIED'),
                 },
               ].map((s) => (
@@ -687,15 +688,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 </span>
               </div>
               <p className="mt-1.5 text-xs text-[#64748B]">
-                {kycConfig?.liveApi ? (
-                  'Enter your 10-character PAN (AAAAA9999A) and legal name for official API verification. Only XXXXX1234X is retained.'
-                ) : (
-                  <>
-                    Enter synthetic token <code className="font-mono text-[#0F294A]">DEMO-PAN-1001</code> (pass) or{' '}
-                    <code className="font-mono text-[#0F294A]">DEMO-PAN-FAIL</code> (fail). Real PAN/Aadhaar returns{' '}
-                    <code className="font-mono text-[#EF4444]">400 REAL_PII_BLOCKED</code>.
-                  </>
-                )}
+                Enter your 10-character PAN (e.g. <code className="font-mono text-[#0F294A]">ABCPK1234K</code>) and legal name for verification. The 5th character must match your surname initial (or first name initial for single-word names).
               </p>
 
               <form onSubmit={handleKycSubmit} className="mt-5 space-y-4">
@@ -715,43 +708,18 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-[#0F294A]">
-                    {kycConfig?.liveApi ? 'PAN Number (AAAAA9999A)' : 'Synthetic PAN Reference'}
+                    PAN Number (ABCPK1234K)
                   </label>
                   <input
                     type="text"
+                    maxLength={10}
                     value={panInput}
-                    onChange={(e) => setPanInput(e.target.value.toUpperCase())}
-                    placeholder={kycConfig?.liveApi ? 'ABCDE1234F' : 'DEMO-PAN-1001'}
+                    onChange={(e) => setPanInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10))}
+                    placeholder="ABCPK1234K"
                     className="mt-2 h-[52px] w-full rounded-[12px] border border-[#E2E8F0] bg-white px-4 font-mono text-sm uppercase text-[#0F294A] outline-none focus:border-[#1B4B9C]"
                     required
                   />
                 </div>
-
-                {!kycConfig?.liveApi && (
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPanInput('DEMO-PAN-1001')}
-                      className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1 text-xs font-medium text-[#0F294A] hover:border-[#1B4B9C]"
-                    >
-                      Fill DEMO-PAN-1001
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPanInput('DEMO-PAN-FAIL')}
-                      className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1 text-xs font-medium text-[#0F294A] hover:border-[#F59E0B]"
-                    >
-                      Fill DEMO-PAN-FAIL
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPanInput('ABCDE1234F')}
-                      className="rounded-full border border-[#EF4444]/30 bg-[#FEF2F2] px-3 py-1 text-xs font-medium text-[#EF4444]"
-                    >
-                      Test Real PAN Block
-                    </button>
-                  </div>
-                )}
 
                 {kycAlert && (
                   <div
@@ -774,9 +742,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 >
                   {kycBusy
                     ? 'Verifying Identity...'
-                    : kycConfig?.liveApi
-                      ? 'Verify PAN & Issue VC'
-                      : 'Verify Synthetic eKYC'}
+                    : 'Verify PAN & Issue Identity'}
                 </button>
               </form>
             </div>
@@ -795,37 +761,44 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 </div>
                 <div className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-3">
                   <div className="text-[11px] font-medium text-[#64748B]">eKYC Status</div>
-                  <div className="mt-1 text-xs font-bold text-[#0F294A]">
-                    {user.kycStatus}
-                    {kycNameMatch !== null && (
-                      <span className="ml-1.5 font-normal text-[#64748B]">
-                        ({kycNameMatch ? 'Name Match' : 'Name Mismatch'})
-                      </span>
-                    )}
+                  <div
+                    className={`mt-1 text-xs font-bold ${
+                      user.kycStatus === 'VERIFIED'
+                        ? 'text-[#065F46]'
+                        : user.kycStatus === 'FAILED'
+                          ? 'text-[#EF4444]'
+                          : 'text-[#B45309]'
+                    }`}
+                  >
+                    {user.kycStatus === 'VERIFIED' && kycNameMatch !== false
+                      ? 'Verified · Name Match'
+                      : user.kycStatus === 'FAILED'
+                        ? 'Verification Failed'
+                        : user.kycStatus}
                   </div>
                   {kycRegisteredName && (
                     <div className="mt-0.5 truncate text-[11px] text-[#64748B]">
-                      Registered: {kycRegisteredName}
+                      Holder: {kycRegisteredName}
                     </div>
                   )}
                 </div>
               </div>
 
               <p className="mt-4 text-xs text-[#64748B]">
-                Upload supporting proof (PDF, TXT, or JSON up to 5 MB) to Kubo IPFS / CIDv1 blockstore and anchor its SHA-256 on Hardhat.
+                Upload supporting proof (PDF, TXT, or JSON up to 5 MB) to decentralized IPFS storage with SHA-256 cryptographic integrity.
               </p>
 
               <form onSubmit={handleStandaloneUpload} className="mt-4 space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-[#0F294A]">
-                    Select Loan Application
+                    Target Record
                   </label>
                   <select
                     value={kycDocLoanId}
                     onChange={(e) => setKycDocLoanId(e.target.value)}
                     className="mt-2 h-[52px] w-full rounded-[12px] border border-[#E2E8F0] bg-white px-4 text-sm text-[#0F294A] outline-none focus:border-[#1B4B9C]"
                   >
-                    <option value="">Select a loan...</option>
+                    <option value="ACCOUNT_KYC">Account KYC / Identity Proof</option>
                     {loans.map((l) => (
                       <option key={l.id} value={l.id}>
                         {l.id} — {formatINR(l.requestedAmount)} ({l.status})
@@ -848,17 +821,43 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
 
                 <button
                   type="submit"
-                  disabled={uploadingDoc || !kycDocLoanId || !kycDocFile}
+                  disabled={uploadingDoc || !kycDocFile}
                   className="inline-flex h-[52px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#1B4B9C] font-display text-sm font-semibold text-white transition hover:bg-[#153C7E] disabled:opacity-60"
                 >
                   <UploadIcon className="h-4 w-4" />
                   {uploadingDoc ? 'Pinning to IPFS...' : 'Pin Document & Anchor Hash'}
                 </button>
               </form>
+
+              {accountDocs.length > 0 && (
+                <div className="mt-4 space-y-2 border-t border-[#E2E8F0] pt-4">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                    Pinned Identity Documents ({accountDocs.length})
+                  </div>
+                  {accountDocs.map((doc) => (
+                    <DocumentRow
+                      key={doc.id}
+                      token={token}
+                      doc={doc}
+                      subtitle={`${(doc.sizeBytes / 1024).toFixed(1)} KB`}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <VcCard vc={user.vc} title="Step 3 · Your Signed Digital Verifiable Credential" />
+          <VcCard
+            vc={user.vc}
+            title="Digital Identity Credential"
+            holderName={kycRegisteredName || user.fullName || user.name}
+            maskedPan={user.maskedPan ?? user.syntheticPanRef}
+            kycLabel={
+              user.kycStatus === 'VERIFIED' && kycNameMatch !== false
+                ? 'Verified · Name Match'
+                : undefined
+            }
+          />
         </div>
       )}
 
@@ -875,7 +874,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                   New Micro-Loan Application
                 </h2>
                 <p className="mt-1 text-xs text-[#64748B]">
-                  Strictly 8 non-protected numeric underwriting features — zero demographic attributes collected.
+                  Strictly non-protected numeric underwriting features — zero demographic attributes collected.
                 </p>
               </div>
 
@@ -995,16 +994,6 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#0F294A]">Business Vintage (Months)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={businessVintageMonths}
-                    onChange={(e) => setBusinessVintageMonths(Number(e.target.value))}
-                    className="mt-1.5 h-11 w-full rounded-[12px] border border-[#E2E8F0] px-3.5 text-sm tabular-nums outline-none focus:border-[#1B4B9C]"
-                  />
-                </div>
-                <div>
                   <label className="block text-xs font-medium text-[#0F294A]">Avg Digital Txn Vol (₹)</label>
                   <input
                     type="number"
@@ -1030,7 +1019,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-[#0F294A]">
-                  Attach Synthetic Proof Document (Optional · PDF/TXT/JSON, max 5 MB)
+                  Attach Proof Document (Optional · PDF/TXT/JSON, max 5 MB)
                 </label>
                 <input
                   type="file"
@@ -1056,7 +1045,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
             <div className="space-y-6 lg:col-span-5">
               <div className="rounded-[16px] border border-[#E2E8F0] bg-white p-6 shadow-hero">
                 <h3 className="font-display text-base font-semibold text-[#0F294A]">
-                  Live Simulated EMI Preview
+                  EMI Repayment Preview
                 </h3>
                 <div className="mt-4 rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-4">
                   <div className="text-xs font-medium text-[#64748B]">Estimated Monthly EMI</div>
@@ -1232,24 +1221,12 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                         </div>
                         <div className="mt-2 space-y-2">
                           {selectedDetail.documents.map((doc) => (
-                            <div
+                            <DocumentRow
                               key={doc.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs"
-                            >
-                              <div className="flex items-center gap-2">
-                                <FileTextIcon className="h-4 w-4 text-[#1B4B9C]" />
-                                <span className="font-medium text-[#0F294A]">{doc.fileName}</span>
-                                <span className="font-mono text-[11px] text-[#64748B]">{shortHash(doc.cid, 12, 8)}</span>
-                              </div>
-                              <a
-                                href={apiClient.getDocumentRawUrl(doc.cid)}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="font-semibold text-[#1B4B9C] hover:underline"
-                              >
-                                Download Verified
-                              </a>
-                            </div>
+                              token={token}
+                              doc={doc}
+                              subtitle={`${(doc.sizeBytes / 1024).toFixed(1)} KB`}
+                            />
                           ))}
                         </div>
                       </div>
@@ -1376,7 +1353,7 @@ export const BorrowerWorkspace: React.FC<BorrowerWorkspaceProps> = ({
                 </div>
               ) : (
                 <div className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-                  <div className="text-xs text-[#64748B]">Simulated Repayment Amount</div>
+                  <div className="text-xs text-[#64748B]">Repayment Amount</div>
                   <div className="mt-1 font-display text-2xl font-bold text-[#0F294A] tabular-nums">
                     {formatINR(resolvedRepayAmount)}
                   </div>

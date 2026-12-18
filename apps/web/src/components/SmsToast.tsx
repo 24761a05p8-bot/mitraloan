@@ -44,7 +44,7 @@ export const SmsToast: React.FC<SmsToastProps> = ({
               MitraLoan Verification Code
             </p>
             <p className="text-[11px] font-medium text-[#64748B]">
-              Local SMS Provider Adapter · +91 {phoneNumber}
+              SMS Verification · +91 {phoneNumber}
             </p>
           </div>
         </div>

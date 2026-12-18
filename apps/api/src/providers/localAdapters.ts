@@ -10,6 +10,7 @@ import type {
 } from './interfaces.js';
 
 const DEMO_PAN_PASS_REGEX = /^DEMO-PAN-[A-Z0-9]{4,}$/i;
+export const INDIAN_PAN_STRUCTURE_REGEX = /^[A-Z]{3}[PCHABGJLFT][A-Z][0-9]{4}[A-Z]$/;
 
 export class RealPiiBlockedError extends Error {
   readonly code = 'REAL_PII_BLOCKED';

@@ -1,5 +1,7 @@
 import type { Database } from 'sql.js';
 import type {
+  AccountStatus,
+  AdminAccountRecord,
   AuditEvent,
   DemoUser,
   DocumentRecord,
@@ -12,7 +14,17 @@ import type {
 } from '@mitraloan/shared';
 import { execSql, queryAll, queryOne } from './sqlite.js';
 
+export function formatAccountCode(index: number): string {
+  return `ML-${String(Math.max(1, index + 1)).padStart(6, '0')}`;
+}
+
 export function mapUserRow(row: Record<string, unknown>): DemoUser {
+  const accountIndex = Number(row.hardhat_account_index);
+  const accountCode = row.account_code ? String(row.account_code) : formatAccountCode(accountIndex);
+  const rawStatus = row.account_status ? String(row.account_status).toUpperCase() : 'ACTIVE';
+  const accountStatus: AccountStatus =
+    rawStatus === 'REVOKED' || rawStatus === 'PENDING' ? rawStatus : 'ACTIVE';
+  const hasPassword = Boolean(row.password_hash && String(row.password_hash).length > 0);
   return {
     id: String(row.id),
     name: String(row.name),
@@ -22,10 +34,36 @@ export function mapUserRow(row: Record<string, unknown>): DemoUser {
     syntheticPanRef: row.synthetic_pan_ref ? String(row.synthetic_pan_ref) : null,
     did: String(row.did),
     evmAddress: String(row.evm_address),
-    hardhatAccountIndex: Number(row.hardhat_account_index),
+    hardhatAccountIndex: accountIndex,
     vc: row.vc_json ? (JSON.parse(String(row.vc_json)) as VerifiableCredential) : null,
+    fullName: row.full_name ? String(row.full_name) : String(row.name),
+    dob: row.dob ? String(row.dob) : null,
+    email: row.email ? String(row.email) : null,
+    address: row.address ? String(row.address) : null,
+    maskedPan: row.masked_pan ? String(row.masked_pan) : null,
+    username: row.username ? String(row.username) : null,
+    accountCode,
+    accountStatus,
+    mobileVerified: Boolean(row.mobile_verified),
+    panVerified: Boolean(row.pan_verified),
+    hasPassword,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapAdminAccountRow(row: Record<string, unknown>): AdminAccountRecord {
+  const user = mapUserRow(row);
+  const hasPassword = Boolean(user.hasPassword);
+  return {
+    ...user,
+    accountCode: user.accountCode ?? formatAccountCode(user.hardhatAccountIndex),
+    accountStatus: user.accountStatus ?? 'ACTIVE',
+    mobileVerified: Boolean(user.mobileVerified),
+    panVerified: Boolean(user.panVerified),
+    hasPassword,
+    signInMethod: hasPassword ? 'Password + OTP' : 'Mobile OTP',
+    hasVc: Boolean(user.vc),
   };
 }
 
@@ -282,11 +320,58 @@ export function findUserById(db: Database, userId: string): DemoUser | null {
   return row ? mapUserRow(row) : null;
 }
 
+export function findUserByUsernameWithSecret(
+  db: Database,
+  username: string
+): { user: DemoUser; passwordHash: string | null } | null {
+  const row = queryOne(db, 'SELECT * FROM users WHERE lower(username) = lower(?)', [
+    username.trim(),
+  ]);
+  if (!row) return null;
+  return {
+    user: mapUserRow(row),
+    passwordHash: row.password_hash ? String(row.password_hash) : null,
+  };
+}
+
+export function findUserByEmail(db: Database, email: string): DemoUser | null {
+  const row = queryOne(db, 'SELECT * FROM users WHERE lower(email) = lower(?)', [email.trim()]);
+  return row ? mapUserRow(row) : null;
+}
+
+export function listAdminAccounts(db: Database): AdminAccountRecord[] {
+  const rows = queryAll(
+    db,
+    'SELECT * FROM users ORDER BY hardhat_account_index ASC, created_at ASC'
+  );
+  return rows.map(mapAdminAccountRow);
+}
+
+export function getNextAccountCode(db: Database): string {
+  const rows = queryAll<{ account_code: string | null; hardhat_account_index: number }>(
+    db,
+    'SELECT account_code, hardhat_account_index FROM users'
+  );
+  let maxNum = 0;
+  for (const r of rows) {
+    if (r.account_code) {
+      const m = /^ML-(\d+)$/.exec(String(r.account_code));
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    }
+    maxNum = Math.max(maxNum, Number(r.hardhat_account_index) + 1);
+  }
+  return `ML-${String(maxNum + 1).padStart(6, '0')}`;
+}
+
 export function insertUser(db: Database, user: DemoUser): void {
+  const accountCode = user.accountCode ?? formatAccountCode(user.hardhatAccountIndex);
   execSql(
     db,
-    `INSERT INTO users (id, name, role, phone_number, kyc_status, synthetic_pan_ref, did, evm_address, hardhat_account_index, vc_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO users (
+       id, name, role, phone_number, kyc_status, synthetic_pan_ref, did, evm_address,
+       hardhat_account_index, vc_json, full_name, dob, email, address, masked_pan,
+       username, account_code, account_status, mobile_verified, pan_verified, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       user.id,
       user.name,
@@ -298,9 +383,95 @@ export function insertUser(db: Database, user: DemoUser): void {
       user.evmAddress,
       user.hardhatAccountIndex,
       user.vc ? JSON.stringify(user.vc) : null,
+      user.fullName ?? user.name,
+      user.dob ?? null,
+      user.email ?? null,
+      user.address ?? null,
+      user.maskedPan ?? null,
+      user.username ?? null,
+      accountCode,
+      user.accountStatus ?? 'ACTIVE',
+      user.mobileVerified ? 1 : 0,
+      user.panVerified ? 1 : 0,
       user.createdAt,
       user.updatedAt,
     ]
+  );
+}
+
+export function updateUserMobileVerified(
+  db: Database,
+  userId: string,
+  updatedAt: string
+): void {
+  execSql(
+    db,
+    'UPDATE users SET mobile_verified = 1, updated_at = ? WHERE id = ?',
+    [updatedAt, userId]
+  );
+}
+
+export function updateUserOnboardingProfile(
+  db: Database,
+  userId: string,
+  profile: {
+    fullName: string;
+    dob: string;
+    email: string;
+    address: string;
+    maskedPan: string;
+    panHash: string;
+    username: string;
+    passwordHash: string;
+    accountCode: string;
+    updatedAt: string;
+  }
+): void {
+  execSql(
+    db,
+    `UPDATE users
+     SET name = ?,
+         full_name = ?,
+         dob = ?,
+         email = ?,
+         address = ?,
+         masked_pan = ?,
+         synthetic_pan_ref = ?,
+         pan_hash = ?,
+         username = ?,
+         password_hash = ?,
+         account_code = COALESCE(account_code, ?),
+         mobile_verified = 1,
+         updated_at = ?
+     WHERE id = ?`,
+    [
+      profile.fullName,
+      profile.fullName,
+      profile.dob,
+      profile.email,
+      profile.address,
+      profile.maskedPan,
+      profile.maskedPan,
+      profile.panHash,
+      profile.username,
+      profile.passwordHash,
+      profile.accountCode,
+      profile.updatedAt,
+      userId,
+    ]
+  );
+}
+
+export function updateUserAccountStatus(
+  db: Database,
+  userId: string,
+  status: AccountStatus,
+  updatedAt: string
+): void {
+  execSql(
+    db,
+    'UPDATE users SET account_status = ?, updated_at = ? WHERE id = ?',
+    [status, updatedAt, userId]
   );
 }
 

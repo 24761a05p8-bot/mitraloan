@@ -7,6 +7,8 @@ export type UserRole = 'BORROWER' | 'LENDER' | 'ADMIN' | 'AUDITOR';
 
 export type KycStatus = 'PENDING' | 'VERIFIED' | 'FAILED';
 
+export type AccountStatus = 'ACTIVE' | 'PENDING' | 'REVOKED';
+
 export interface VerifiableCredentialProof {
   type: 'Ed25519Signature2020';
   created: string;
@@ -46,8 +48,29 @@ export interface DemoUser {
   evmAddress: string;
   hardhatAccountIndex: number;
   vc: VerifiableCredential | null;
+  fullName?: string | null;
+  dob?: string | null;
+  email?: string | null;
+  address?: string | null;
+  maskedPan?: string | null;
+  username?: string | null;
+  accountCode?: string | null;
+  accountStatus?: AccountStatus;
+  mobileVerified?: boolean;
+  panVerified?: boolean;
+  hasPassword?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AdminAccountRecord extends DemoUser {
+  accountCode: string;
+  accountStatus: AccountStatus;
+  mobileVerified: boolean;
+  panVerified: boolean;
+  hasPassword: boolean;
+  signInMethod: 'Password + OTP' | 'Mobile OTP';
+  hasVc: boolean;
 }
 
 export interface LoanProduct {

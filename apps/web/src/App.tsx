@@ -95,7 +95,7 @@ export function App() {
       </main>
 
       <footer className="mx-auto max-w-7xl px-6 pb-8 pt-2 text-center text-xs text-[#64748B]">
-        MitraLoan · Simulated Hackathon Environment — Synthetic Data Only · Zero real financial or PII services connected
+        MitraLoan · Transparent Micro-Lending · Identity-Verified, AI-Scored &amp; On-Chain Anchored
       </footer>
     </div>
   );

@@ -15,9 +15,14 @@ const TIER_BADGE: Record<RiskTier, { bg: string; text: string; label: string }> 
 
 export const AiWaterfallChart: React.FC<AiWaterfallChartProps> = ({ assessment }) => {
   const tier = TIER_BADGE[assessment.riskTier];
+  const visibleDrivers = assessment.topDrivers.filter(
+    (d) =>
+      d.feature !== 'businessVintageMonths' &&
+      !d.label.toLowerCase().includes('business vintage')
+  );
   const maxAbsImpact = Math.max(
     0.05,
-    ...assessment.topDrivers.map((d) => Math.abs(d.impact))
+    ...visibleDrivers.map((d) => Math.abs(d.impact))
   );
 
   return (
@@ -91,7 +96,7 @@ export const AiWaterfallChart: React.FC<AiWaterfallChartProps> = ({ assessment }
         </div>
 
         <div className="space-y-2.5">
-          {assessment.topDrivers.map((driver) => {
+          {visibleDrivers.map((driver) => {
             const decreasesRisk = driver.direction === 'DECREASES_RISK';
             const widthPct = Math.max(8, Math.round((Math.abs(driver.impact) / maxAbsImpact) * 100));
             return (
@@ -130,7 +135,7 @@ export const AiWaterfallChart: React.FC<AiWaterfallChartProps> = ({ assessment }
         <span className="font-semibold">Summary:</span> {assessment.explanationSummary}
       </p>
       <p className="mt-2 text-[11px] text-[#64748B]">
-        Advisory Notice: Scores are generated on a synthetic hackathon dataset for decision support only—protected demographic attributes are strictly excluded.
+        Advisory Notice: Scores are generated for underwriting decision support only — protected demographic attributes are strictly excluded.
       </p>
     </div>
   );

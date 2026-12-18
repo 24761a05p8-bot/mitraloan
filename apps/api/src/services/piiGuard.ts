@@ -70,17 +70,27 @@ export function piiRegexGuard(req: Request, res: Response, next: NextFunction): 
     req.path === '/api/identity/verify-kyc' &&
     isLiveKycEnabled();
 
-  const bodySkip = allowPanFieldOnLiveKyc ? new Set(['pan', 'syntheticPanRef']) : undefined;
+  const allowPanOnOnboarding =
+    req.method === 'POST' &&
+    (req.path === '/api/identity/kyc/verify' || req.path === '/api/auth/register-borrower');
+
+  const bodySkip =
+    allowPanFieldOnLiveKyc
+      ? new Set(['pan', 'syntheticPanRef'])
+      : allowPanOnOnboarding
+        ? new Set(['pan'])
+        : undefined;
+
   const bodyHit = findRealPiiInPayload(req.body, undefined, bodySkip);
   if (bodyHit) {
     res.status(400).json({
       error: 'REAL_PII_BLOCKED',
-      message: `Real Indian ${bodyHit.kind} detected in '${bodyHit.field}'. Only synthetic demo tokens are permitted.`,
+      message: `Unmasked Indian ${bodyHit.kind} detected in '${bodyHit.field}'. Submit sensitive identifiers only through the dedicated KYC verification endpoint.`,
     });
     return;
   }
 
-  if (allowPanFieldOnLiveKyc && req.body && typeof req.body === 'object') {
+  if ((allowPanFieldOnLiveKyc || allowPanOnOnboarding) && req.body && typeof req.body === 'object') {
     const bodyObj = req.body as Record<string, unknown>;
     const rawPan = String(bodyObj.pan ?? bodyObj.syntheticPanRef ?? '');
     if (REAL_AADHAAR_REGEX.test(rawPan)) {

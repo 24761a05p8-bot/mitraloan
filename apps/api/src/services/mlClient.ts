@@ -60,7 +60,27 @@ export async function scoreLoanApplication(
       signal: AbortSignal.timeout(3000),
     });
     if (res.ok) {
-      return (await res.json()) as MlPredictResponse;
+      const data = (await res.json()) as MlPredictResponse;
+      const filteredDrivers = data.topDrivers.filter(
+        (d) => d.feature !== 'businessVintageMonths'
+      );
+      let explanationSummary = data.explanationSummary;
+      if (
+        explanationSummary.includes('Business Vintage') &&
+        filteredDrivers.length >= 2
+      ) {
+        const [lead, second] = filteredDrivers;
+        explanationSummary = `Risk tier ${data.riskTier} (PD ${data.pdScore.toFixed(4)}, credit score ${data.creditScore}). Primary drivers: ${lead!.label} (${lead!.direction.toLowerCase().replace('_', ' ')}) and ${second!.label} (${second!.direction.toLowerCase().replace('_', ' ')}).`;
+        if (data.anomalyFlag) {
+          explanationSummary +=
+            ' Statistical outlier pattern flagged for lender review (ANOMALY_REVIEW).';
+        }
+      }
+      return {
+        ...data,
+        topDrivers: filteredDrivers,
+        explanationSummary,
+      };
     }
   } catch {
     // Deterministic local fallback if ML service isn't started yet

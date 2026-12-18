@@ -7,6 +7,19 @@ interface TopNavProps {
   onSignOut: () => void;
 }
 
+function formatDisplayName(user: DemoUser): string {
+  const candidate = (user.fullName || user.name || '').trim();
+  const legacyMatch = /^Demo\s+([A-Z]+)\s*\((\d+)\)$/i.exec(candidate);
+  if (legacyMatch) {
+    const roleTitle =
+      legacyMatch[1]!.charAt(0).toUpperCase() + legacyMatch[1]!.slice(1).toLowerCase();
+    return `${roleTitle} · ${legacyMatch[2]}`;
+  }
+  if (candidate) return candidate;
+  const roleTitle = user.role.charAt(0) + user.role.slice(1).toLowerCase();
+  return `${roleTitle} · ${user.phoneNumber.slice(-4)}`;
+}
+
 export const TopNav: React.FC<TopNavProps> = ({ user, onSignOut }) => {
   const [copiedDid, setCopiedDid] = useState(false);
 
@@ -62,7 +75,7 @@ export const TopNav: React.FC<TopNavProps> = ({ user, onSignOut }) => {
           </span>
 
           <span className="hidden text-xs font-medium text-[#64748B] md:inline">
-            {user.name}
+            {formatDisplayName(user)}
           </span>
 
           <button

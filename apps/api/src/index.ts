@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { getDb, queryAll } from './db/sqlite.js';
 import { mapProductRow } from './db/repositories.js';
 import authRouter from './routes/auth.js';
+import adminRouter from './routes/admin.js';
 import identityRouter from './routes/identity.js';
 import loansRouter from './routes/loans.js';
 import documentsRouter from './routes/documents.js';
@@ -62,6 +63,7 @@ export function createApp() {
   });
 
   app.use('/api/auth', authRouter);
+  app.use('/api/admin', adminRouter);
   app.use('/api/identity', identityRouter);
   app.use('/api/loans', loansRouter);
   app.use('/api/documents', documentsRouter);

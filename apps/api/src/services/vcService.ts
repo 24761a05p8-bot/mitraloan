@@ -9,7 +9,7 @@ import {
 } from '@mitraloan/shared';
 import { REPO_ROOT } from '../config.js';
 
-const ISSUER_DID = 'did:mitraloan:issuer:finchain-forge-2026';
+const ISSUER_DID = 'did:mitraloan:issuer:mitraloan-trust-authority';
 const VERIFICATION_METHOD = `${ISSUER_DID}#ed25519-key-1`;
 const KEY_FILE = path.resolve(REPO_ROOT, './data/issuer-ed25519.json');
 

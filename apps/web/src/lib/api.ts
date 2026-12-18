@@ -1,4 +1,6 @@
 import type {
+  AccountStatus,
+  AdminAccountRecord,
   AuditEvent,
   DemoUser,
   DocumentRecord,
@@ -113,17 +115,17 @@ export interface HealthResponse {
     ipfsMode: 'KUBO' | 'LOCAL_BLOCKSTORE';
   };
   providers?: {
-    otp: 'local' | 'twilio' | 'firebase';
+    otp: 'local' | 'twilio' | 'firebase' | 'android_gateway';
     smsAdapter: string;
     firebaseAdmin: boolean;
-    kyc: 'local' | 'sandbox' | 'cashfree';
+    kyc: 'local' | 'sandbox' | 'cashfree' | 'official';
     kycAdapter: string;
     liveKyc: boolean;
   };
 }
 
 export interface KycConfigResponse {
-  kycProvider: 'local' | 'sandbox' | 'cashfree';
+  kycProvider: 'local' | 'sandbox' | 'cashfree' | 'official';
   providerName: string;
   liveApi: boolean;
   mode: 'LIVE_API' | 'SANDBOX_DEMO';
@@ -220,6 +222,84 @@ export const apiClient = {
       body: JSON.stringify({ idToken, role, name }),
     }),
 
+  passwordLogin: (username: string, password: string) =>
+    requestJson<{ token: string; user: DemoUser }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  checkAvailability: (payload: { username?: string; phoneNumber?: string; email?: string }) =>
+    requestJson<{
+      available: boolean;
+      conflicts: { username: boolean; phoneNumber: boolean; email: boolean };
+    }>('/auth/check-availability', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  registerBorrower: (
+    token: string,
+    payload: {
+      fullName: string;
+      dob: string;
+      email: string;
+      address: string;
+      pan: string;
+      username: string;
+      password: string;
+    }
+  ) =>
+    requestJson<{
+      registered: boolean;
+      maskedPan: string;
+      accountCode: string;
+      user: DemoUser;
+    }>(
+      '/auth/register-borrower',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    ),
+
+  verifyOnboardingKyc: (token: string, pan: string, fullName?: string) =>
+    requestJson<{
+      verified: boolean;
+      kycStatus: 'PENDING' | 'VERIFIED' | 'FAILED';
+      kycStatusLabel?: string;
+      maskedPan: string;
+      syntheticPanRef: string;
+      mode?: string;
+      provider?: string;
+      nameMatch?: boolean | null;
+      registeredName?: string | null;
+      message?: string;
+      vc: VerifiableCredential | null;
+      user: DemoUser;
+      reason?: string;
+    }>(
+      '/identity/kyc/verify',
+      {
+        method: 'POST',
+        body: JSON.stringify({ pan, ...(fullName?.trim() ? { fullName: fullName.trim() } : {}) }),
+      },
+      token
+    ),
+
+  listAdminAccounts: (token: string) =>
+    requestJson<{ accounts: AdminAccountRecord[] }>('/admin/accounts', {}, token),
+
+  updateAdminAccountStatus: (token: string, id: string, status: Extract<AccountStatus, 'ACTIVE' | 'REVOKED'>) =>
+    requestJson<{ account: AdminAccountRecord }>(
+      `/admin/accounts/${encodeURIComponent(id)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      },
+      token
+    ),
+
   me: (token: string) => requestJson<{ user: DemoUser }>('/auth/me', {}, token),
 
   getKycConfig: () => requestJson<KycConfigResponse>('/identity/kyc-config'),
@@ -286,8 +366,68 @@ export const apiClient = {
     );
   },
 
+  uploadDocumentDirect: (token: string, file: File, loanId?: string) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (loanId && loanId !== 'ACCOUNT_KYC') {
+      form.append('loanId', loanId);
+    }
+    return requestJson<{ document: DocumentRecord; auditEvent: AuditEvent }>(
+      '/documents/upload',
+      {
+        method: 'POST',
+        body: form,
+      },
+      token
+    );
+  },
+
+  listAccountDocuments: (token: string) =>
+    requestJson<{ documents: DocumentRecord[] }>('/documents/account/me', {}, token),
+
+  listUserKycDocuments: (token: string, userId: string) =>
+    requestJson<{ documents: DocumentRecord[] }>(
+      `/documents/user/${encodeURIComponent(userId)}`,
+      {},
+      token
+    ),
+
   verifyDocumentCid: (cid: string) =>
     requestJson<DocumentVerifyResponse>(`/documents/${encodeURIComponent(cid)}`),
+
+  fetchDocumentBlob: async (
+    token: string,
+    cid: string,
+    download = false
+  ): Promise<{ blob: Blob; filename: string; verified: boolean }> => {
+    const qs = download ? '?download=1' : '';
+    const res = await fetch(`${API_BASE}/documents/${encodeURIComponent(cid)}/file${qs}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!res.ok) {
+      let code = `HTTP_${res.status}`;
+      let message = `Failed to load document (HTTP ${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: string; message?: string };
+        if (errBody.error) code = errBody.error;
+        if (errBody.message) message = errBody.message;
+      } catch {
+        // keep default message
+      }
+      throw new ApiError(code, message, res.status);
+    }
+
+    const disp = res.headers.get('Content-Disposition') ?? '';
+    const filenameMatch = /filename="?([^";\r\n]+)"?/i.exec(disp);
+    const filename = filenameMatch?.[1]?.trim() || `document-${cid.slice(0, 10)}`;
+    const verified = res.headers.get('X-IPFS-SHA256-Verified') === 'true';
+    const blob = await res.blob();
+    return { blob, filename, verified };
+  },
 
   getDocumentRawUrl: (cid: string) => `${API_BASE}/documents/${encodeURIComponent(cid)}?format=raw`,
 

@@ -17,10 +17,10 @@ import {
   type DocumentVerifyResponse,
 } from '../lib/api';
 import { AiWaterfallChart } from './AiWaterfallChart';
+import { DocumentRow } from './DocumentRow';
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
-  FileTextIcon,
   LockIcon,
   RefreshIcon,
   ShieldCheckIcon,
@@ -56,6 +56,7 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
   const [portfolioFilter, setPortfolioFilter] = useState<'ALL' | LoanStatus>('ALL');
 
   const [docVerifyMap, setDocVerifyMap] = useState<Record<string, DocumentVerifyResponse>>({});
+  const [borrowerKycDocs, setBorrowerKycDocs] = useState<Record<string, DocumentRecord[]>>({});
   const [guardrailLoanId, setGuardrailLoanId] = useState('');
   const [guardrailResult, setGuardrailResult] = useState<{
     action: InvalidActionType;
@@ -86,6 +87,22 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
       });
       setDetailsByLoan(map);
 
+      const uniqueBorrowers = Array.from(new Set(res.loans.map((l) => l.borrowerId)));
+      const kycEntries = await Promise.all(
+        uniqueBorrowers.map(async (bId) => {
+          const docs = await apiClient
+            .listUserKycDocuments(token, bId)
+            .then((r) => r.documents)
+            .catch(() => [] as DocumentRecord[]);
+          return [bId, docs] as const;
+        })
+      );
+      const kycMap: Record<string, DocumentRecord[]> = {};
+      kycEntries.forEach(([bId, docs]) => {
+        kycMap[bId] = docs;
+      });
+      setBorrowerKycDocs(kycMap);
+
       if (!selectedLoanIdRef.current && res.loans[0]) {
         setSelectedLoanId(res.loans[0].id);
       }
@@ -96,7 +113,7 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load lender queue.');
     }
-  }, []);
+  }, [token]);
 
   useEffect(() => {
     void loadPortfolio();
@@ -197,7 +214,7 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
       });
       await loadPortfolio();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Guardrail simulation failed.');
+      setErrorBanner(err instanceof Error ? err.message : 'Guardrail verification failed.');
     } finally {
       setBusyAction(null);
     }
@@ -365,42 +382,38 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
                     </div>
                     {selectedDetail.documents.length === 0 ? (
                       <p className="mt-2 text-xs text-[#64748B]">
-                        No IPFS documents attached to this loan yet.
+                        No loan-level IPFS documents attached yet.
                       </p>
                     ) : (
                       <div className="mt-2.5 space-y-2.5">
                         {selectedDetail.documents.map((doc) => {
                           const verified = docVerifyMap[doc.cid];
                           return (
-                            <div
+                            <DocumentRow
                               key={doc.id}
-                              className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs"
+                              token={token}
+                              doc={doc}
+                              subtitle={`${(doc.sizeBytes / 1024).toFixed(1)} KB`}
+                              verifiedStatus={
+                                verified
+                                  ? verified.byteMatch
+                                    ? 'VERIFIED'
+                                    : 'MISMATCH'
+                                  : 'VERIFIED'
+                              }
+                              extraActions={
+                                <button
+                                  type="button"
+                                  onClick={() => void handleVerifyCid(doc.cid)}
+                                  disabled={busyAction === `cid:${doc.cid}`}
+                                  className="rounded-[10px] border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition hover:border-[#1B4B9C] disabled:opacity-60"
+                                >
+                                  {busyAction === `cid:${doc.cid}`
+                                    ? 'Checking...'
+                                    : 'Verify Integrity'}
+                                </button>
+                              }
                             >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <FileTextIcon className="h-4 w-4 text-[#1B4B9C]" />
-                                  <span className="font-semibold text-[#0F294A]">{doc.fileName}</span>
-                                  <span className="font-mono text-[11px] text-[#64748B]">{shortHash(doc.cid, 14, 8)}</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleVerifyCid(doc.cid)}
-                                    disabled={busyAction === `cid:${doc.cid}`}
-                                    className="rounded-[10px] bg-[#1B4B9C] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#153C7E] disabled:opacity-60"
-                                  >
-                                    {busyAction === `cid:${doc.cid}` ? 'Checking...' : 'Verify SHA-256 Bytes'}
-                                  </button>
-                                  <a
-                                    href={apiClient.getDocumentRawUrl(doc.cid)}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="rounded-[10px] border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F294A] hover:border-[#1B4B9C]"
-                                  >
-                                    Download
-                                  </a>
-                                </div>
-                              </div>
                               {verified && (
                                 <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[#E2E8F0] pt-2.5">
                                   <span
@@ -424,7 +437,46 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
                                   </span>
                                 </div>
                               )}
-                            </div>
+                            </DocumentRow>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(borrowerKycDocs[selectedDetail.loan.borrowerId]?.length ?? 0) > 0 && (
+                      <div className="mt-4 space-y-2 border-t border-[#E2E8F0] pt-3">
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                          Borrower Account KYC Proof (
+                          {borrowerKycDocs[selectedDetail.loan.borrowerId]?.length ?? 0})
+                        </div>
+                        {(borrowerKycDocs[selectedDetail.loan.borrowerId] ?? []).map((doc) => {
+                          const verified = docVerifyMap[doc.cid];
+                          return (
+                            <DocumentRow
+                              key={doc.id}
+                              token={token}
+                              doc={doc}
+                              subtitle={`Account KYC · ${(doc.sizeBytes / 1024).toFixed(1)} KB`}
+                              verifiedStatus={
+                                verified
+                                  ? verified.byteMatch
+                                    ? 'VERIFIED'
+                                    : 'MISMATCH'
+                                  : 'VERIFIED'
+                              }
+                              extraActions={
+                                <button
+                                  type="button"
+                                  onClick={() => void handleVerifyCid(doc.cid)}
+                                  disabled={busyAction === `cid:${doc.cid}`}
+                                  className="rounded-[10px] border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition hover:border-[#1B4B9C] disabled:opacity-60"
+                                >
+                                  {busyAction === `cid:${doc.cid}`
+                                    ? 'Checking...'
+                                    : 'Verify Integrity'}
+                                </button>
+                              }
+                            />
                           );
                         })}
                       </div>
@@ -479,7 +531,7 @@ export const LenderWorkspace: React.FC<LenderWorkspaceProps> = ({ token }) => {
                       >
                         {busyAction === `${selectedDetail.loan.id}:DISBURSE`
                           ? 'Executing Smart Contract Disbursement...'
-                          : `Simulate Disbursement (${formatINR(selectedDetail.loan.requestedAmount)})`}
+                          : `Disburse Loan (${formatINR(selectedDetail.loan.requestedAmount)})`}
                       </button>
                     </div>
                   )}

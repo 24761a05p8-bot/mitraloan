@@ -12,11 +12,10 @@ import {
   shortHash,
   type DocumentVerifyResponse,
 } from '../lib/api';
+import { DocumentRow } from './DocumentRow';
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
-  FileTextIcon,
-  LinkIcon,
   RefreshIcon,
   ShieldCheckIcon,
 } from './Icons';
@@ -99,7 +98,7 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
       setReport(rep);
       await loadAuditorData();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Simulate tamper failed.');
+      setErrorBanner(err instanceof Error ? err.message : 'Tamper verification failed.');
     } finally {
       setBusy(null);
     }
@@ -304,7 +303,7 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
                   onClick={() => void handleSimulateTamper()}
                   className="h-[52px] rounded-[12px] border border-[#EF4444] bg-[#FEF2F2] px-5 font-display text-xs font-semibold text-[#EF4444] transition hover:bg-[#EF4444] hover:text-white disabled:opacity-60"
                 >
-                  {busy === 'tamper' ? 'Mutating SQLite...' : 'Simulate Off-Chain DB Tamper'}
+                  {busy === 'tamper' ? 'Testing Tamper...' : 'Test Tamper Detection'}
                 </button>
                 <button
                   type="button"
@@ -333,6 +332,30 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
                   <span className="text-[#64748B]">Lifecycle Status (Excluded from Event #1):</span>
                   <div className="mt-0.5 font-semibold text-[#1B4B9C]">{selectedLoan.status}</div>
                 </div>
+              </div>
+            )}
+
+            {selectedLoan && allDocs.some((d) => d.loanId === selectedLoan.id) && (
+              <div className="mt-4 space-y-2 border-t border-[#E2E8F0] pt-4">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                  Pinned IPFS Documents for {selectedLoan.id}
+                </div>
+                {allDocs
+                  .filter((d) => d.loanId === selectedLoan.id)
+                  .map((doc) => {
+                    const proof = docProofs[doc.cid];
+                    return (
+                      <DocumentRow
+                        key={doc.id}
+                        token={token}
+                        doc={doc}
+                        subtitle={`${(doc.sizeBytes / 1024).toFixed(1)} KB · ${doc.storageBackend}`}
+                        verifiedStatus={
+                          proof ? (proof.byteMatch ? 'VERIFIED' : 'MISMATCH') : 'VERIFIED'
+                        }
+                      />
+                    );
+                  })}
               </div>
             )}
           </div>
@@ -468,49 +491,25 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
             {allDocs.map((doc) => {
               const proof = docProofs[doc.cid];
               return (
-                <div
+                <DocumentRow
                   key={doc.id}
-                  className="rounded-[12px] border border-[#E2E8F0] bg-[#F8FAFC] p-4 text-xs"
+                  token={token}
+                  doc={doc}
+                  subtitle={`${doc.loanId} · ${(doc.sizeBytes / 1024).toFixed(1)} KB · ${doc.storageBackend}`}
+                  verifiedStatus={
+                    proof ? (proof.byteMatch ? 'VERIFIED' : 'MISMATCH') : 'VERIFIED'
+                  }
+                  extraActions={
+                    <button
+                      type="button"
+                      disabled={busy === `doc:${doc.cid}`}
+                      onClick={() => void handleVerifyIpfsDoc(doc.cid)}
+                      className="rounded-[10px] border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition hover:border-[#1B4B9C] disabled:opacity-60"
+                    >
+                      {busy === `doc:${doc.cid}` ? 'Verifying...' : 'Verify SHA-256 Bytes'}
+                    </button>
+                  }
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <span className="flex h-9 w-9 items-center justify-center rounded-full border border-[#E2E8F0] bg-white text-[#1B4B9C]">
-                        <FileTextIcon className="h-4 w-4" />
-                      </span>
-                      <div>
-                        <div className="font-display text-sm font-semibold text-[#0F294A]">
-                          {doc.fileName}{' '}
-                          <span className="font-normal text-[#64748B]">
-                            ({doc.loanId} · {(doc.sizeBytes / 1024).toFixed(1)} KB · {doc.storageBackend})
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-[#64748B]">
-                          <LinkIcon className="h-3 w-3" />
-                          <span>CID: {doc.cid}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={busy === `doc:${doc.cid}`}
-                        onClick={() => void handleVerifyIpfsDoc(doc.cid)}
-                        className="rounded-[12px] bg-[#1B4B9C] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#153C7E] disabled:opacity-60"
-                      >
-                        {busy === `doc:${doc.cid}` ? 'Verifying...' : 'Verify SHA-256 Bytes'}
-                      </button>
-                      <a
-                        href={apiClient.getDocumentRawUrl(doc.cid)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="rounded-[12px] border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-semibold text-[#0F294A] hover:border-[#1B4B9C]"
-                      >
-                        Download
-                      </a>
-                    </div>
-                  </div>
-
                   {proof && (
                     <div className="mt-3 rounded-[10px] border border-[#E2E8F0] bg-white p-3">
                       <div className="flex flex-wrap items-center gap-2">
@@ -539,7 +538,7 @@ export const AuditorWorkspace: React.FC<AuditorWorkspaceProps> = ({ token }) => 
                       </div>
                     </div>
                   )}
-                </div>
+                </DocumentRow>
               );
             })}
 

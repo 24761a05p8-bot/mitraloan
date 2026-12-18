@@ -24,8 +24,13 @@ import { issueVerifiableCredential } from '../apps/api/src/services/vcService.js
 interface SeedUserSpec {
   id: string;
   name: string;
+  fullName: string;
   role: UserRole;
   phoneNumber: string;
+  email: string;
+  username: string;
+  accountCode: string;
+  maskedPan: string;
   syntheticPanRef: string;
   hardhatAccountIndex: number;
 }
@@ -33,34 +38,54 @@ interface SeedUserSpec {
 const SEED_USERS: SeedUserSpec[] = [
   {
     id: 'usr_seed_borrower',
-    name: 'Asha Kirana Store',
+    name: 'Aarav Sharma',
+    fullName: 'Aarav Sharma',
     role: 'BORROWER',
     phoneNumber: '9000000001',
-    syntheticPanRef: 'DEMO-PAN-1001',
+    email: 'aarav.sharma@mitraloan.in',
+    username: 'aarav.sharma',
+    accountCode: 'ML-000001',
+    maskedPan: 'XXXXX1001K',
+    syntheticPanRef: 'XXXXX1001K',
     hardhatAccountIndex: 0,
   },
   {
     id: 'usr_seed_lender',
-    name: 'Sahyadri MicroFinance',
+    name: 'Priya Nair',
+    fullName: 'Priya Nair',
     role: 'LENDER',
     phoneNumber: '9000000002',
-    syntheticPanRef: 'DEMO-PAN-1002',
+    email: 'priya.nair@mitraloan.in',
+    username: 'priya.nair',
+    accountCode: 'ML-000002',
+    maskedPan: 'XXXXX1002K',
+    syntheticPanRef: 'XXXXX1002K',
     hardhatAccountIndex: 1,
   },
   {
     id: 'usr_seed_admin',
-    name: 'MitraLoan Ops Admin',
+    name: 'Vikram Deshmukh',
+    fullName: 'Vikram Deshmukh',
     role: 'ADMIN',
     phoneNumber: '9000000003',
-    syntheticPanRef: 'DEMO-PAN-1003',
+    email: 'vikram.deshmukh@mitraloan.in',
+    username: 'vikram.deshmukh',
+    accountCode: 'ML-000003',
+    maskedPan: 'XXXXX1003K',
+    syntheticPanRef: 'XXXXX1003K',
     hardhatAccountIndex: 2,
   },
   {
     id: 'usr_seed_auditor',
-    name: 'FinChain Audit Node',
+    name: 'Ananya Iyer',
+    fullName: 'Ananya Iyer',
     role: 'AUDITOR',
     phoneNumber: '9000000004',
-    syntheticPanRef: 'DEMO-PAN-1004',
+    email: 'ananya.iyer@mitraloan.in',
+    username: 'ananya.iyer',
+    accountCode: 'ML-000004',
+    maskedPan: 'XXXXX1004K',
+    syntheticPanRef: 'XXXXX1004K',
     hardhatAccountIndex: 3,
   },
 ];
@@ -105,7 +130,7 @@ async function main() {
   const db = await getDb();
   const now = new Date().toISOString();
 
-  // 1. Seed 4 demo users
+  // 1. Seed 4 primary accounts
   const seededUsers: DemoUser[] = [];
   for (const spec of SEED_USERS) {
     const evmAddress = getHardhatAddressForIndex(spec.hardhatAccountIndex);
@@ -122,8 +147,16 @@ async function main() {
     const user: DemoUser = {
       id: spec.id,
       name: spec.name,
+      fullName: spec.fullName,
       role: spec.role,
       phoneNumber: spec.phoneNumber,
+      email: spec.email,
+      username: spec.username,
+      accountCode: spec.accountCode,
+      accountStatus: 'ACTIVE',
+      maskedPan: spec.maskedPan,
+      mobileVerified: true,
+      panVerified: true,
       kycStatus: 'VERIFIED',
       syntheticPanRef: spec.syntheticPanRef,
       did,
@@ -139,8 +172,11 @@ async function main() {
     if (!existing) {
       execSql(
         db,
-        `INSERT INTO users (id, name, role, phone_number, kyc_status, synthetic_pan_ref, did, evm_address, hardhat_account_index, vc_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (
+           id, name, role, phone_number, kyc_status, synthetic_pan_ref, did, evm_address,
+           hardhat_account_index, vc_json, full_name, email, username, masked_pan,
+           account_code, account_status, mobile_verified, pan_verified, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           user.id,
           user.name,
@@ -152,11 +188,50 @@ async function main() {
           user.evmAddress,
           user.hardhatAccountIndex,
           JSON.stringify(user.vc),
+          spec.fullName,
+          spec.email,
+          spec.username,
+          spec.maskedPan,
+          spec.accountCode,
+          'ACTIVE',
+          1,
+          1,
           user.createdAt,
           user.updatedAt,
         ]
       );
       await blockchainClient.registerParticipant(user.evmAddress, user.role);
+    } else {
+      execSql(
+        db,
+        `UPDATE users
+         SET name = ?,
+             full_name = ?,
+             email = ?,
+             username = ?,
+             masked_pan = ?,
+             synthetic_pan_ref = ?,
+             account_code = ?,
+             account_status = COALESCE(account_status, 'ACTIVE'),
+             mobile_verified = 1,
+             pan_verified = 1,
+             kyc_status = 'VERIFIED',
+             vc_json = ?,
+             updated_at = ?
+         WHERE phone_number = ?`,
+        [
+          spec.name,
+          spec.fullName,
+          spec.email,
+          spec.username,
+          spec.maskedPan,
+          spec.syntheticPanRef,
+          spec.accountCode,
+          JSON.stringify(user.vc),
+          now,
+          spec.phoneNumber,
+        ]
+      );
     }
   }
 
@@ -196,7 +271,7 @@ async function main() {
   }> = [
     {
       loan: {
-        id: 'loan_demo_001',
+        id: 'loan_001',
         onChainLoanId: null,
         borrowerId: borrower.id,
         borrowerDid: borrower.did,
@@ -221,8 +296,8 @@ async function main() {
         updatedAt: now,
       },
       risk: {
-        id: 'risk_demo_001',
-        loanId: 'loan_demo_001',
+        id: 'risk_001',
+        loanId: 'loan_001',
         modelVersion: '1.0.0',
         pdScore: 0.14,
         creditScore: 816,
@@ -243,7 +318,7 @@ async function main() {
     },
     {
       loan: {
-        id: 'loan_demo_002',
+        id: 'loan_002',
         onChainLoanId: null,
         borrowerId: borrower.id,
         borrowerDid: borrower.did,
@@ -268,8 +343,8 @@ async function main() {
         updatedAt: now,
       },
       risk: {
-        id: 'risk_demo_002',
-        loanId: 'loan_demo_002',
+        id: 'risk_002',
+        loanId: 'loan_002',
         modelVersion: '1.0.0',
         pdScore: 0.28,
         creditScore: 732,
@@ -417,7 +492,7 @@ async function main() {
     });
   }
 
-  console.log('Seeded 4 demo users (9000000001-9000000004), 3 loan products, and 2 sample loans.');
+  console.log('Seeded 4 accounts (ML-000001 to ML-000004), 3 loan products, and 2 loans (loan_001, loan_002).');
 }
 
 main()

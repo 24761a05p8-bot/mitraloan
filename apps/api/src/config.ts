@@ -6,8 +6,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '../../../');
 export const API_ROOT = path.resolve(__dirname, '../');
 
-export type OtpProviderMode = 'local' | 'twilio' | 'firebase';
-export type KycProviderMode = 'local' | 'sandbox' | 'cashfree';
+export type OtpProviderMode = 'local' | 'twilio' | 'firebase' | 'android_gateway';
+export type KycProviderMode = 'local' | 'sandbox' | 'cashfree' | 'official';
 
 function loadEnvFile(filePath: string): void {
   if (!fs.existsSync(filePath)) return;
@@ -36,13 +36,13 @@ loadEnvFile(path.join(REPO_ROOT, '.env'));
 
 function parseOtpProvider(raw?: string): OtpProviderMode {
   const val = (raw ?? 'local').trim().toLowerCase();
-  if (val === 'twilio' || val === 'firebase') return val;
+  if (val === 'twilio' || val === 'firebase' || val === 'android_gateway') return val;
   return 'local';
 }
 
 function parseKycProvider(raw?: string): KycProviderMode {
   const val = (raw ?? 'local').trim().toLowerCase();
-  if (val === 'sandbox' || val === 'cashfree') return val;
+  if (val === 'sandbox' || val === 'cashfree' || val === 'official') return val;
   return 'local';
 }
 
@@ -78,7 +78,19 @@ export const config = {
     'packages/contracts/deployments/localhost.json'
   ),
   get otpProvider(): OtpProviderMode {
-    return parseOtpProvider(process.env.OTP_PROVIDER);
+    return parseOtpProvider(process.env.SMS_PROVIDER || process.env.OTP_PROVIDER);
+  },
+  get smsProvider(): OtpProviderMode {
+    return parseOtpProvider(process.env.SMS_PROVIDER || process.env.OTP_PROVIDER);
+  },
+  get androidSmsUrl(): string {
+    return (process.env.ANDROID_SMS_URL ?? '').trim();
+  },
+  get androidSmsUser(): string {
+    return (process.env.ANDROID_SMS_USER ?? '').trim();
+  },
+  get androidSmsPassword(): string {
+    return (process.env.ANDROID_SMS_PASSWORD ?? '').trim();
   },
   get twilioAccountSid(): string {
     return (process.env.TWILIO_ACCOUNT_SID ?? '').trim();
