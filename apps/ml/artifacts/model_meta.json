@@ -62,5 +62,5 @@
     "Linear logistic regression assumes monotonic log-odds relationships after standardization and does not model complex non-linear feature interactions beyond the two engineered debt ratios.",
     "IsolationForest anomaly flagging detects statistical outliers relative to the synthetic training distribution (5% contamination rate) and requires human lender review rather than automatic rejection."
   ],
-  "trainedAt": "2026-12-18T10:44:32.055316+00:00"
+  "trainedAt": "2026-12-18T11:13:36.055567+00:00"
 }

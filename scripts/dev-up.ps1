@@ -57,7 +57,7 @@ function Wait-TcpPort {
 Write-Host "Starting MitraLoan local stack from $RepoRoot ..." -ForegroundColor Cyan
 
 # 1. Start Hardhat local EVM (:8545)
-$chainProc = Start-Process -FilePath "pnpm" -ArgumentList "--filter", "@mitraloan/contracts", "node" `
+$chainProc = Start-Process -FilePath "pnpm.cmd" -ArgumentList "--filter", "@mitraloan/contracts", "node" `
     -WorkingDirectory $RepoRoot `
     -RedirectStandardOutput (Join-Path $LogDir "hardhat.out.log") `
     -RedirectStandardError (Join-Path $LogDir "hardhat.err.log") `
@@ -87,7 +87,7 @@ $mlProc = Start-Process -FilePath $pythonExe `
 Wait-HttpHealth -Name "ML Risk Service" -Url "http://127.0.0.1:8001/health"
 
 # 3. Start Express API Gateway (:4000)
-$apiProc = Start-Process -FilePath "pnpm" -ArgumentList "--filter", "@mitraloan/api", "dev" `
+$apiProc = Start-Process -FilePath "pnpm.cmd" -ArgumentList "--filter", "@mitraloan/api", "dev" `
     -WorkingDirectory $RepoRoot `
     -RedirectStandardOutput (Join-Path $LogDir "api.out.log") `
     -RedirectStandardError (Join-Path $LogDir "api.err.log") `
@@ -95,7 +95,7 @@ $apiProc = Start-Process -FilePath "pnpm" -ArgumentList "--filter", "@mitraloan/
 Wait-HttpHealth -Name "MitraLoan API" -Url "http://127.0.0.1:4000/api/health"
 
 # 4. Start Vite React Web UI (:5173)
-$webProc = Start-Process -FilePath "pnpm" -ArgumentList "--filter", "@mitraloan/web", "dev" `
+$webProc = Start-Process -FilePath "pnpm.cmd" -ArgumentList "--filter", "@mitraloan/web", "dev" `
     -WorkingDirectory $RepoRoot `
     -RedirectStandardOutput (Join-Path $LogDir "web.out.log") `
     -RedirectStandardError (Join-Path $LogDir "web.err.log") `
@@ -109,3 +109,4 @@ Write-Host "  ML Service  : http://127.0.0.1:8001 (PID $($mlProc.Id))"
 Write-Host "  API Server  : http://127.0.0.1:4000 (PID $($apiProc.Id))"
 Write-Host "  Web UI      : http://127.0.0.1:5173 (PID $($webProc.Id))"
 Write-Host "Run 'pnpm seed' in another terminal to populate demo users, products, and sample loans."
+
