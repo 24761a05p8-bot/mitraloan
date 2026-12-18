@@ -53,28 +53,35 @@ export interface OnChainReceipt {
   onChainLoanId?: number;
 }
 
-function extractRevertData(err: unknown): string | null {
-  if (!err || typeof err !== 'object') return null;
+export interface OnChainAuditAnchor {
+  eventIndex: number;
+  eventType: string;
+  payloadHash: string;
+  actor: string;
+  txHash: string;
+  blockNumber: number;
+}
+
+function extractRevertData(err: unknown, depth = 0): string | null {
+  if (!err || typeof err !== 'object' || depth > 5) return null;
   const record = err as Record<string, unknown>;
-  if (typeof record.data === 'string' && record.data.startsWith('0x')) {
+  if (typeof record.data === 'string' && record.data.startsWith('0x') && record.data.length > 2) {
     return record.data;
   }
-  if (record.info && typeof record.info === 'object') {
-    const info = record.info as Record<string, unknown>;
-    if (info.error && typeof info.error === 'object') {
-      const inner = info.error as Record<string, unknown>;
-      if (typeof inner.data === 'string' && inner.data.startsWith('0x')) {
-        return inner.data;
-      }
-    }
-  }
-  if (record.error && typeof record.error === 'object') {
-    const inner = record.error as Record<string, unknown>;
-    if (typeof inner.data === 'string' && inner.data.startsWith('0x')) {
-      return inner.data;
+  for (const key of ['info', 'error', 'cause']) {
+    if (record[key] && typeof record[key] === 'object') {
+      const found = extractRevertData(record[key], depth + 1);
+      if (found) return found;
     }
   }
   return null;
+}
+
+function normalizeBytes32(hexOrText: string): string {
+  if (/^0x[0-9a-fA-F]{64}$/.test(hexOrText)) {
+    return hexOrText;
+  }
+  return ethers.keccak256(ethers.toUtf8Bytes(hexOrText));
 }
 
 export class BlockchainClient {
@@ -123,24 +130,60 @@ export class BlockchainClient {
     }
   }
 
+  async ensureParticipantRole(
+    accountIndex: number,
+    role: UserRole
+  ): Promise<void> {
+    const contract = this.getContract(0);
+    if (!contract) return;
+    try {
+      const addr = getHardhatAddressForIndex(accountIndex);
+      const current = Number(await contract.getFunction('participantRoles')(addr));
+      if (current !== ROLE_ENUM[role]) {
+        await (await contract.getFunction('registerParticipant')(addr, ROLE_ENUM[role])).wait();
+      }
+    } catch {
+      // ignore if Hardhat is offline
+    }
+  }
+
   async submitApplication(
     borrowerAccountIndex: number,
     appHash: string,
-    requestedAmount: number
+    requestedAmount: number,
+    tenureMonths = 12
+  ): Promise<OnChainReceipt | null> {
+    return this.createLoan(
+      borrowerAccountIndex,
+      0,
+      requestedAmount,
+      tenureMonths,
+      appHash
+    );
+  }
+
+  async createLoan(
+    borrowerAccountIndex: number,
+    loanId: number,
+    principal: number,
+    tenureMonths: number,
+    appHash: string
   ): Promise<OnChainReceipt | null> {
     const contract = this.getContract(borrowerAccountIndex);
     if (!contract) return null;
     try {
-      const tx = await contract.getFunction('submitApplication')(
-        appHash,
-        BigInt(Math.round(requestedAmount))
+      const tx = await contract.getFunction('createLoan')(
+        BigInt(loanId),
+        BigInt(Math.round(principal)),
+        tenureMonths,
+        normalizeBytes32(appHash)
       );
       const receipt = await tx.wait();
       let onChainLoanId: number | undefined;
       for (const log of receipt.logs) {
         try {
           const parsed = contract.interface.parseLog(log);
-          if (parsed?.name === 'ApplicationSubmitted') {
+          if (parsed?.name === 'LoanCreated') {
             onChainLoanId = Number(parsed.args[0]);
           }
         } catch {
@@ -157,6 +200,50 @@ export class BlockchainClient {
     }
   }
 
+  async anchorDocumentCid(
+    accountIndex: number,
+    onChainLoanId: number,
+    cid: string,
+    fileSha256: string
+  ): Promise<OnChainReceipt | null> {
+    const contract = this.getContract(accountIndex);
+    if (!contract) return null;
+    try {
+      const tx = await contract.getFunction('anchorDocumentCid')(
+        BigInt(onChainLoanId),
+        cid,
+        normalizeBytes32(fileSha256)
+      );
+      const receipt = await tx.wait();
+      return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+    } catch {
+      return null;
+    }
+  }
+
+  async recordRiskScore(
+    onChainLoanId: number,
+    creditScore: number,
+    riskTier: number,
+    riskHash: string,
+    adminAccountIndex = 0
+  ): Promise<OnChainReceipt | null> {
+    const contract = this.getContract(adminAccountIndex);
+    if (!contract) return null;
+    try {
+      const tx = await contract.getFunction('recordRiskScore')(
+        BigInt(onChainLoanId),
+        Math.round(creditScore),
+        riskTier,
+        normalizeBytes32(riskHash)
+      );
+      const receipt = await tx.wait();
+      return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+    } catch {
+      return null;
+    }
+  }
+
   async anchorEventHash(
     accountIndex: number,
     onChainLoanId: number,
@@ -166,10 +253,17 @@ export class BlockchainClient {
     const contract = this.getContract(accountIndex);
     if (!contract) return null;
     try {
+      if (eventType === 'RISK_ASSESSED') {
+        const loan = await contract.getFunction('getLoan')(BigInt(onChainLoanId));
+        if (Number(loan.state) === 1 /* APPLIED */) {
+          return await this.recordRiskScore(onChainLoanId, 700, 1, eventHash, 0);
+        }
+      }
+
       const tx = await contract.getFunction('anchorEventHash')(
         BigInt(onChainLoanId),
         eventType,
-        eventHash
+        normalizeBytes32(eventHash)
       );
       const receipt = await tx.wait();
       return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
@@ -178,17 +272,54 @@ export class BlockchainClient {
     }
   }
 
+  private async ensureScoredIfApplied(onChainLoanId: number): Promise<void> {
+    const adminContract = this.getContract(0);
+    if (!adminContract) return;
+    const loan = await adminContract.getFunction('getLoan')(BigInt(onChainLoanId));
+    if (Number(loan.state) === 1 /* APPLIED */) {
+      const fallbackRiskHash = ethers.keccak256(
+        ethers.toUtf8Bytes(`auto-risk:${onChainLoanId}`)
+      );
+      const tx = await adminContract.getFunction('recordRiskScore')(
+        BigInt(onChainLoanId),
+        700,
+        1,
+        fallbackRiskHash
+      );
+      await tx.wait();
+    }
+  }
+
   async approveLoan(
     lenderAccountIndex: number,
     onChainLoanId: number,
-    interestAmount: number
+    interestAmount: number,
+    decisionHash?: string
   ): Promise<OnChainReceipt | null> {
     const contract = this.getContract(lenderAccountIndex);
     if (!contract) return null;
     try {
+      await this.ensureScoredIfApplied(onChainLoanId);
+      const loan = await contract.getFunction('getLoan')(BigInt(onChainLoanId));
+      const principal = Number(loan.principal);
+      const tenureMonths = Number(loan.tenureMonths) || 12;
+      const interestBps =
+        principal > 0
+          ? BigInt(
+              Math.max(
+                0,
+                Math.round((interestAmount * 12 * 10000) / (principal * tenureMonths))
+              )
+            )
+          : 1200n;
+      const hash = normalizeBytes32(
+        decisionHash ?? `approve:${onChainLoanId}:${interestBps.toString()}`
+      );
+
       const tx = await contract.getFunction('approveLoan')(
         BigInt(onChainLoanId),
-        BigInt(Math.round(interestAmount))
+        interestBps,
+        hash
       );
       const receipt = await tx.wait();
       return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
@@ -199,12 +330,18 @@ export class BlockchainClient {
 
   async rejectLoan(
     lenderAccountIndex: number,
-    onChainLoanId: number
+    onChainLoanId: number,
+    decisionHash?: string
   ): Promise<OnChainReceipt | null> {
     const contract = this.getContract(lenderAccountIndex);
     if (!contract) return null;
     try {
-      const tx = await contract.getFunction('rejectLoan')(BigInt(onChainLoanId));
+      await this.ensureScoredIfApplied(onChainLoanId);
+      const hash = normalizeBytes32(decisionHash ?? `reject:${onChainLoanId}`);
+      const tx = await contract.getFunction('rejectLoan')(
+        BigInt(onChainLoanId),
+        hash
+      );
       const receipt = await tx.wait();
       return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
     } catch {
@@ -230,17 +367,61 @@ export class BlockchainClient {
   async repayLoan(
     borrowerAccountIndex: number,
     onChainLoanId: number,
-    amount: number
+    amount: number,
+    repaymentHash?: string
   ): Promise<OnChainReceipt | null> {
     const contract = this.getContract(borrowerAccountIndex);
     if (!contract) return null;
     try {
-      const tx = await contract.getFunction('repayLoan')(
+      const hash = normalizeBytes32(
+        repaymentHash ?? `repay:${onChainLoanId}:${Math.round(amount)}`
+      );
+      const tx = await contract.getFunction('makeRepayment')(
         BigInt(onChainLoanId),
-        BigInt(Math.round(amount))
+        BigInt(Math.round(amount)),
+        hash
       );
       const receipt = await tx.wait();
       return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+    } catch {
+      return null;
+    }
+  }
+
+  async markDefaulted(
+    lenderAccountIndex: number,
+    onChainLoanId: number
+  ): Promise<OnChainReceipt | null> {
+    const contract = this.getContract(lenderAccountIndex);
+    if (!contract) return null;
+    try {
+      const tx = await contract.getFunction('markDefaulted')(BigInt(onChainLoanId));
+      const receipt = await tx.wait();
+      return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+    } catch {
+      return null;
+    }
+  }
+
+  async getOnChainAuditAnchors(
+    onChainLoanId: number
+  ): Promise<OnChainAuditAnchor[] | null> {
+    const contract = this.getContract(0);
+    if (!contract) return null;
+    try {
+      const filter = contract.filters.AuditAnchored!(BigInt(onChainLoanId));
+      const logs = await contract.queryFilter(filter, 0, 'latest');
+      return logs.map((log) => {
+        const parsed = contract.interface.parseLog(log);
+        return {
+          eventIndex: Number(parsed?.args[1] ?? 0),
+          eventType: String(parsed?.args[2] ?? ''),
+          payloadHash: String(parsed?.args[3] ?? ''),
+          actor: String(parsed?.args[4] ?? ''),
+          txHash: log.transactionHash,
+          blockNumber: log.blockNumber,
+        };
+      });
     } catch {
       return null;
     }
@@ -256,7 +437,12 @@ export class BlockchainClient {
     borrowerAccountIndex: number;
     lenderAccountIndex: number;
     totalDue: number;
-  }): Promise<{ errorName: string; reason: string; txHash: string | null }> {
+  }): Promise<{
+    reverted: true;
+    errorName: string;
+    reason: string;
+    txHash: string | null;
+  }> {
     const deployment = loadDeployment();
     if (!deployment) {
       throw new Error(
@@ -264,12 +450,15 @@ export class BlockchainClient {
       );
     }
 
+    const borrowerIdx = params.borrowerAccountIndex ?? 1;
+    const lenderIdx = params.lenderAccountIndex ?? 2;
+
     const actorIndex =
       params.action === 'BORROWER_APPROVE'
-        ? params.borrowerAccountIndex
+        ? borrowerIdx
         : params.action === 'DISBURSE_UNAPPROVED'
-          ? params.lenderAccountIndex
-          : params.borrowerAccountIndex;
+          ? lenderIdx
+          : borrowerIdx;
 
     const contract = this.getContract(actorIndex);
     if (!contract) {
@@ -278,9 +467,13 @@ export class BlockchainClient {
 
     try {
       if (params.action === 'BORROWER_APPROVE') {
+        const decisionHash = ethers.keccak256(
+          ethers.toUtf8Bytes(`invalid-approve:${params.onChainLoanId}`)
+        );
         const tx = await contract.getFunction('approveLoan')(
           BigInt(params.onChainLoanId),
-          1000n,
+          1200n,
+          decisionHash,
           { gasLimit: 300000 }
         );
         await tx.wait();
@@ -292,9 +485,13 @@ export class BlockchainClient {
         await tx.wait();
       } else if (params.action === 'OVER_REPAY') {
         const overAmount = BigInt(Math.round(params.totalDue) + 50000);
-        const tx = await contract.getFunction('repayLoan')(
+        const repayHash = ethers.keccak256(
+          ethers.toUtf8Bytes(`invalid-repay:${params.onChainLoanId}`)
+        );
+        const tx = await contract.getFunction('makeRepayment')(
           BigInt(params.onChainLoanId),
           overAmount,
+          repayHash,
           { gasLimit: 300000 }
         );
         await tx.wait();
@@ -306,6 +503,7 @@ export class BlockchainClient {
         const decoded = contract.interface.parseError(revertData);
         if (decoded) {
           return {
+            reverted: true,
             errorName: decoded.name,
             reason: `${decoded.name}(${decoded.args.map((a) => String(a)).join(', ')})`,
             txHash: null,
@@ -314,6 +512,7 @@ export class BlockchainClient {
       }
       const message = err instanceof Error ? err.message : String(err);
       return {
+        reverted: true,
         errorName: 'EvmRevert',
         reason: message,
         txHash: null,

@@ -12,11 +12,23 @@ async function main() {
   await registry.waitForDeployment();
   const address = await registry.getAddress();
 
-  // Register default seeded accounts: #0 Borrower, #1 Lender, #2 Admin, #3 Auditor
-  if (signers[0]) await (await registry.registerParticipant(signers[0].address, 1)).wait();
-  if (signers[1]) await (await registry.registerParticipant(signers[1].address, 2)).wait();
-  if (signers[2]) await (await registry.registerParticipant(signers[2].address, 3)).wait();
-  if (signers[3]) await (await registry.registerParticipant(signers[3].address, 4)).wait();
+  // Register default seeded accounts matching scripts/seed-demo.ts:
+  // #0 Borrower (retains deployer admin fallback), #1 Lender, #2 Admin, #3 Auditor
+  const roleAssignments: Array<{ index: number; role: number; label: string }> = [
+    { index: 0, role: 1, label: "BORROWER" },
+    { index: 1, role: 2, label: "LENDER" },
+    { index: 2, role: 3, label: "ADMIN" },
+    { index: 3, role: 4, label: "AUDITOR" },
+  ];
+
+  for (const item of roleAssignments) {
+    const signer = signers[item.index];
+    if (signer) {
+      const registerFn = registry.getFunction("registerParticipant");
+      await (await registerFn(signer.address, item.role)).wait();
+      console.log(`Registered #${item.index} (${signer.address}) as ${item.label}`);
+    }
+  }
 
   const artifactPath = path.resolve(
     __dirname,
