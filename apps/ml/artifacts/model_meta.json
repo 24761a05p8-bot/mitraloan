@@ -1,0 +1,66 @@
+{
+  "modelName": "MitraLoan-FairCredit-LR-IF",
+  "modelVersion": "1.0.0",
+  "protectedAttributesExcluded": [
+    "age",
+    "gender",
+    "caste",
+    "religion",
+    "region",
+    "maritalStatus",
+    "pinCode",
+    "name",
+    "aadhaar",
+    "pan"
+  ],
+  "featureNames": [
+    "monthlyIncome",
+    "monthlyExpenses",
+    "existingDebtObligations",
+    "requestedAmount",
+    "tenureMonths",
+    "businessVintageMonths",
+    "avgMonthlyDigitalTxnVolume",
+    "pastOnTimeRepaymentRatio"
+  ],
+  "derivedFeatures": [
+    "debt_to_income_ratio",
+    "loan_to_annual_income"
+  ],
+  "modelFeatureNames": [
+    "monthlyIncome",
+    "monthlyExpenses",
+    "existingDebtObligations",
+    "requestedAmount",
+    "tenureMonths",
+    "businessVintageMonths",
+    "avgMonthlyDigitalTxnVolume",
+    "pastOnTimeRepaymentRatio",
+    "debt_to_income_ratio",
+    "loan_to_annual_income"
+  ],
+  "datasetSize": 2500,
+  "defaultRate": 0.1636,
+  "anomalyRate": 0.05,
+  "cvMetrics": {
+    "nSplits": 5,
+    "rocAuc": 0.8208,
+    "rocAucStd": 0.0274,
+    "weightedF1": 0.8657,
+    "weightedF1Std": 0.0162,
+    "brierScore": 0.0921,
+    "brierScoreStd": 0.0064
+  },
+  "thresholds": {
+    "lowMaxPd": 0.22,
+    "mediumMaxPd": 0.48,
+    "highMaxPd": 0.7
+  },
+  "knownLimitations": [
+    "Trained exclusively on a deterministic 2,500-row synthetic MSME borrower dataset (seed=42); not calibrated on live bureau or bank repayment records.",
+    "Not approved or validated for real-world credit underwriting, pricing, or regulatory decisioning.",
+    "Linear logistic regression assumes monotonic log-odds relationships after standardization and does not model complex non-linear feature interactions beyond the two engineered debt ratios.",
+    "IsolationForest anomaly flagging detects statistical outliers relative to the synthetic training distribution (5% contamination rate) and requires human lender review rather than automatic rejection."
+  ],
+  "trainedAt": "2026-12-18T10:44:32.055316+00:00"
+}
