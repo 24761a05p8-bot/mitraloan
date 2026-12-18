@@ -5,7 +5,8 @@ import type {
   VerificationStatus,
 } from '@mitraloan/shared';
 import { execSql, getDb, queryAll, queryOne } from '../db/sqlite.js';
-import { mapAuditRow, mapLoanRow } from '../db/repositories.js';
+import { mapAuditRow, mapLoanRow, mapRiskRow } from '../db/repositories.js';
+import { blockchainClient } from '../services/blockchainClient.js';
 import { recomputeAuditEventHash } from '../services/canonicalHash.js';
 
 const router = Router();
@@ -18,11 +19,18 @@ router.get('/loans/:id/verify', async (req, res) => {
     return;
   }
   const loan = mapLoanRow(loanRow);
+  const riskRow = queryOne(db, 'SELECT * FROM risk_assessments WHERE loan_id = ?', [loan.id]);
+  const riskAssessment = riskRow ? mapRiskRow(riskRow) : null;
   const events = queryAll(
     db,
     'SELECT * FROM audit_events WHERE loan_id = ? ORDER BY sequence ASC',
     [loan.id]
   ).map(mapAuditRow);
+
+  const liveAnchors =
+    loan.onChainLoanId !== null
+      ? await blockchainClient.getOnChainAuditAnchors(loan.onChainLoanId)
+      : null;
 
   let tamperedEvents = 0;
   let missingAnchors = 0;
@@ -31,12 +39,16 @@ router.get('/loans/:id/verify', async (req, res) => {
     const recomputedHash = recomputeAuditEventHash(
       ev.eventType,
       loan,
-      ev.payloadSummary
+      ev.payloadSummary,
+      riskAssessment
     );
+
+    const liveAnchor = liveAnchors?.find((a) => a.eventIndex === ev.sequence - 1);
+    const effectiveOnChainHash = liveAnchor?.payloadHash ?? ev.onChainHash;
 
     const offChainMatchesRecomputed = recomputedHash === ev.offChainHash;
     const onChainMatchesRecomputed =
-      ev.onChainHash !== null && ev.onChainHash === recomputedHash;
+      effectiveOnChainHash !== null && effectiveOnChainHash === recomputedHash;
 
     if (!offChainMatchesRecomputed) {
       tamperedEvents += 1;
@@ -45,13 +57,14 @@ router.get('/loans/:id/verify', async (req, res) => {
         eventType: ev.eventType,
         offChainHash: ev.offChainHash,
         recomputedHash,
-        onChainHash: ev.onChainHash,
+        onChainHash: effectiveOnChainHash,
         matched: false,
-        mismatchReason: 'Off-chain record modified; recomputed canonical hash no longer matches anchored hash.',
+        mismatchReason:
+          'Off-chain record modified; recomputed canonical keccak256 hash no longer matches anchored hash.',
       };
     }
 
-    if (ev.onChainHash === null) {
+    if (effectiveOnChainHash === null) {
       missingAnchors += 1;
       return {
         sequence: ev.sequence,
@@ -60,7 +73,8 @@ router.get('/loans/:id/verify', async (req, res) => {
         recomputedHash,
         onChainHash: null,
         matched: true,
-        mismatchReason: 'On-chain anchor missing (Hardhat node offline when event recorded).',
+        mismatchReason:
+          'On-chain anchor missing (Hardhat node offline when event recorded).',
       };
     }
 
@@ -71,9 +85,9 @@ router.get('/loans/:id/verify', async (req, res) => {
         eventType: ev.eventType,
         offChainHash: ev.offChainHash,
         recomputedHash,
-        onChainHash: ev.onChainHash,
+        onChainHash: effectiveOnChainHash,
         matched: false,
-        mismatchReason: 'Recomputed hash mismatches on-chain anchor.',
+        mismatchReason: 'Recomputed canonical keccak256 hash mismatches on-chain anchor.',
       };
     }
 
@@ -82,7 +96,7 @@ router.get('/loans/:id/verify', async (req, res) => {
       eventType: ev.eventType,
       offChainHash: ev.offChainHash,
       recomputedHash,
-      onChainHash: ev.onChainHash,
+      onChainHash: effectiveOnChainHash,
       matched: true,
     };
   });
@@ -132,16 +146,21 @@ router.post('/loans/:id/simulate-tamper', async (req, res) => {
     );
   }
 
+  const body = (req.body ?? {}) as { field?: string; delta?: number };
+  const delta = typeof body.delta === 'number' && Number.isFinite(body.delta) ? body.delta : 250000;
+  const newPurpose = body.field === 'requestedAmount' ? loan.purpose : `[TAMPERED] ${loan.purpose}`;
+  const newAmount = body.field === 'purpose' ? loan.requestedAmount : loan.requestedAmount + delta;
+
   execSql(
     db,
     'UPDATE loans SET purpose = ?, requested_amount = ? WHERE id = ?',
-    [`[TAMPERED] ${loan.purpose}`, loan.requestedAmount + 250000, loan.id]
+    [newPurpose, newAmount, loan.id]
   );
 
   res.json({
     tampered: true,
     loanId: loan.id,
-    fieldMutated: 'purpose, requestedAmount',
+    fieldMutated: body.field ?? 'purpose, requestedAmount',
   });
 });
 
