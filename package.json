@@ -1,0 +1,22 @@
+{
+  "name": "mitraloan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MitraLoan — AI-Powered Blockchain-Based Smart Lending and Financial Trust Platform",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev:chain": "pnpm --filter @mitraloan/contracts node",
+    "deploy:chain": "pnpm --filter @mitraloan/contracts deploy:local",
+    "dev:api": "pnpm --filter @mitraloan/api dev",
+    "dev:web": "pnpm --filter @mitraloan/web dev",
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test:contracts": "pnpm --filter @mitraloan/contracts test",
+    "test:api": "pnpm --filter @mitraloan/api test",
+    "seed": "pnpm --filter @mitraloan/api exec tsx ../../scripts/seed-demo.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

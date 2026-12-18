@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Python / ML
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Hardhat
+packages/contracts/cache/
+packages/contracts/artifacts/
+packages/contracts/typechain-types/
+
+# Local runtime state
+data/
+*.db
+*.db-journal
+.env
+.env.local
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
