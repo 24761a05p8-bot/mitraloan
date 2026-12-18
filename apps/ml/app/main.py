@@ -1,52 +1,89 @@
+"""FastAPI explainable credit risk and anomaly detection service for MitraLoan (:8001)."""
+
 from __future__ import annotations
 
-from typing import Literal
+import json
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+import joblib
 import numpy as np
 from fastapi import FastAPI
-from pydantic import BaseModel, Field
-from sklearn.ensemble import IsolationForest
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-FEATURE_NAMES: list[str] = [
-    "monthlyIncome",
-    "monthlyExpenses",
-    "existingDebtObligations",
-    "requestedAmount",
-    "tenureMonths",
-    "businessVintageMonths",
-    "avgMonthlyDigitalTxnVolume",
-    "pastOnTimeRepaymentRatio",
-]
-
-FEATURE_LABELS: dict[str, str] = {
-    "monthlyIncome": "Monthly Income",
-    "monthlyExpenses": "Monthly Expenses",
-    "existingDebtObligations": "Existing Debt Obligations",
-    "requestedAmount": "Requested Loan Amount",
-    "tenureMonths": "Loan Tenure (Months)",
-    "businessVintageMonths": "Business Vintage (Months)",
-    "avgMonthlyDigitalTxnVolume": "Avg Monthly Digital Txn Volume",
-    "pastOnTimeRepaymentRatio": "Past On-Time Repayment Ratio",
-}
+from app.features import (
+    ANOMALY_MODEL_PATH,
+    ARTIFACTS_DIR,
+    BASE_FEATURE_NAMES,
+    CREDIT_MODEL_PATH,
+    FEATURE_LABELS,
+    MODEL_FEATURE_NAMES,
+    MODEL_META_PATH,
+    MODEL_NAME,
+    MODEL_VERSION,
+    PROTECTED_ATTRIBUTES_EXCLUDED,
+    build_feature_matrix,
+)
+from app.train import train_and_save
 
 
 class PredictRequest(BaseModel):
-    monthlyIncome: float = Field(..., ge=0)
-    monthlyExpenses: float = Field(..., ge=0)
-    existingDebtObligations: float = Field(..., ge=0)
-    requestedAmount: float = Field(..., gt=0)
-    tenureMonths: int = Field(..., ge=1, le=120)
-    businessVintageMonths: int = Field(..., ge=0)
-    avgMonthlyDigitalTxnVolume: float = Field(..., ge=0)
-    pastOnTimeRepaymentRatio: float = Field(..., ge=0.0, le=1.0)
+    """Strictly 8 non-protected numeric underwriting features (accepts camelCase or snake_case)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    monthlyIncome: float = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices("monthlyIncome", "monthly_income"),
+    )
+    monthlyExpenses: float = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices("monthlyExpenses", "monthly_expenses"),
+    )
+    existingDebtObligations: float = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices("existingDebtObligations", "existing_debt_obligations", "existingEmi", "existing_emi"),
+    )
+    requestedAmount: float = Field(
+        ...,
+        gt=0,
+        validation_alias=AliasChoices("requestedAmount", "requested_amount"),
+    )
+    tenureMonths: int = Field(
+        ...,
+        ge=1,
+        le=120,
+        validation_alias=AliasChoices("tenureMonths", "tenure_months"),
+    )
+    businessVintageMonths: int = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices("businessVintageMonths", "business_vintage_months"),
+    )
+    avgMonthlyDigitalTxnVolume: float = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices("avgMonthlyDigitalTxnVolume", "avg_monthly_digital_txn_volume"),
+    )
+    pastOnTimeRepaymentRatio: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("pastOnTimeRepaymentRatio", "past_on_time_repayment_ratio"),
+    )
 
 
 class RiskDriver(BaseModel):
     feature: str
     label: str
     impact: float
+    impactPoints: float
     direction: Literal["INCREASES_RISK", "DECREASES_RISK"]
+    impactDirection: Literal["POSITIVE", "NEGATIVE"]
     value: float
 
 
@@ -55,130 +92,176 @@ class PredictResponse(BaseModel):
     creditScore: int
     riskTier: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
     anomalyFlag: bool
+    anomalyStatus: Literal["NORMAL", "ANOMALY_REVIEW"]
+    anomalyScore: float
+    modelVersion: str
+    intercept: float
+    logit: float
+    baseCreditScore: float
     topDrivers: list[RiskDriver]
+    featureContributions: list[RiskDriver]
     explanationSummary: str
 
 
-class FairCreditModel:
-    """Deterministic local-first baseline risk & anomaly model trained on synthetic MSME features."""
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
 
-    def __init__(self) -> None:
-        rng = np.random.default_rng(2026)
-        n = 600
-        monthly_income = rng.uniform(18000, 180000, n)
-        monthly_expenses = monthly_income * rng.uniform(0.35, 0.85, n)
-        existing_debt = monthly_income * rng.uniform(0.0, 0.45, n)
-        requested_amount = monthly_income * rng.uniform(1.0, 8.0, n)
-        tenure_months = rng.integers(3, 37, n).astype(float)
-        vintage = rng.integers(3, 120, n).astype(float)
-        digital_vol = monthly_income * rng.uniform(0.25, 1.3, n)
-        repay_ratio = np.clip(rng.normal(0.84, 0.14, n), 0.1, 1.0)
 
-        X = np.column_stack(
-            [
-                monthly_income,
-                monthly_expenses,
-                existing_debt,
-                requested_amount,
-                tenure_months,
-                vintage,
-                digital_vol,
-                repay_ratio,
-            ]
-        )
+def _classify_risk_tier(pd_score: float) -> Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]:
+    if pd_score < 0.22:
+        return "LOW"
+    if pd_score < 0.48:
+        return "MEDIUM"
+    if pd_score < 0.70:
+        return "HIGH"
+    return "CRITICAL"
 
-        # Synthetic risk logit
-        dti = (existing_debt + requested_amount / tenure_months) / np.maximum(monthly_income, 1.0)
-        surplus_ratio = (monthly_income - monthly_expenses) / np.maximum(monthly_income, 1.0)
-        logit = (
-            1.8 * dti
-            - 2.2 * repay_ratio
-            - 1.1 * surplus_ratio
-            - 0.01 * vintage
-            + 0.45
-        )
-        probs = 1.0 / (1.0 + np.exp(-logit))
-        y = (probs > 0.45).astype(int)
 
-        self.scaler = StandardScaler()
-        X_scaled = self.scaler.fit_transform(X)
+class FairCreditService:
+    """Loads persisted LogisticRegression + IsolationForest pipelines for explainable scoring."""
 
-        self.clf = LogisticRegression(random_state=2026, max_iter=500)
-        self.clf.fit(X_scaled, y)
+    def __init__(self, artifacts_dir: Path = ARTIFACTS_DIR) -> None:
+        self.artifacts_dir = artifacts_dir
+        self.credit_path = artifacts_dir / CREDIT_MODEL_PATH.name
+        self.anomaly_path = artifacts_dir / ANOMALY_MODEL_PATH.name
+        self.meta_path = artifacts_dir / MODEL_META_PATH.name
 
-        self.anomaly = IsolationForest(contamination=0.05, random_state=2026)
-        self.anomaly.fit(X_scaled)
+        if not (self.credit_path.exists() and self.anomaly_path.exists() and self.meta_path.exists()):
+            train_and_save(artifacts_dir=artifacts_dir)
+
+        self.credit_pipeline = joblib.load(self.credit_path)
+        self.anomaly_pipeline = joblib.load(self.anomaly_path)
+        with self.meta_path.open("r", encoding="utf-8") as fh:
+            self.metadata: dict[str, Any] = json.load(fh)
+        self.loaded = True
+
+    def model_info(self) -> dict[str, Any]:
+        return {
+            "modelName": self.metadata.get("modelName", MODEL_NAME),
+            "modelVersion": self.metadata.get("modelVersion", MODEL_VERSION),
+            "protectedAttributesExcluded": self.metadata.get(
+                "protectedAttributesExcluded", PROTECTED_ATTRIBUTES_EXCLUDED
+            ),
+            "featureNames": self.metadata.get("featureNames", BASE_FEATURE_NAMES),
+            "derivedFeatures": self.metadata.get("derivedFeatures", []),
+            "modelFeatureNames": self.metadata.get("modelFeatureNames", MODEL_FEATURE_NAMES),
+            "datasetSize": self.metadata.get("datasetSize"),
+            "defaultRate": self.metadata.get("defaultRate"),
+            "anomalyRate": self.metadata.get("anomalyRate"),
+            "cvMetrics": self.metadata.get("cvMetrics", {}),
+            "thresholds": self.metadata.get("thresholds", {}),
+            "knownLimitations": self.metadata.get("knownLimitations", []),
+            "trainedAt": self.metadata.get("trainedAt"),
+        }
 
     def predict(self, req: PredictRequest) -> PredictResponse:
-        vec = np.array([[getattr(req, f) for f in FEATURE_NAMES]], dtype=float)
-        vec_scaled = self.scaler.transform(vec)
-        pd_score = float(np.clip(self.clf.predict_proba(vec_scaled)[0, 1], 0.01, 0.99))
-        credit_score = int(round(900 - pd_score * 600))
+        vec = build_feature_matrix(req.model_dump())
+
+        scaler = self.credit_pipeline.named_steps["scaler"]
+        clf = self.credit_pipeline.named_steps["clf"]
+
+        z_vec = scaler.transform(vec)[0]
+        coefs = clf.coef_[0]
+        intercept = float(clf.intercept_[0])
+        contribs = coefs * z_vec
+        logit = intercept + float(np.sum(contribs))
+        pd_raw = _sigmoid(logit)
+
+        credit_score = int(round(900.0 - pd_raw * 600.0))
         credit_score = max(300, min(900, credit_score))
+        risk_tier = _classify_risk_tier(pd_raw)
 
-        if pd_score < 0.22:
-            risk_tier: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "LOW"
-        elif pd_score < 0.45:
-            risk_tier = "MEDIUM"
-        elif pd_score < 0.70:
-            risk_tier = "HIGH"
-        else:
-            risk_tier = "CRITICAL"
+        # Exact additive score decomposition from baseline intercept probability
+        base_pd = _sigmoid(intercept)
+        base_score = 900.0 - 600.0 * base_pd
+        raw_score = 900.0 - 600.0 * pd_raw
+        delta_score = raw_score - base_score
+        delta_logit = float(np.sum(contribs))
 
-        anomaly_flag = bool(self.anomaly.predict(vec_scaled)[0] == -1)
-
-        # Linear log-odds contributions per feature
-        coefs = self.clf.coef_[0]
-        contribs = vec_scaled[0] * coefs
-        ranked_indices = np.argsort(np.abs(contribs))[::-1][:3]
-        top_drivers = [
-            RiskDriver(
-                feature=FEATURE_NAMES[idx],
-                label=FEATURE_LABELS[FEATURE_NAMES[idx]],
-                impact=round(float(contribs[idx]), 4),
-                direction="INCREASES_RISK" if contribs[idx] > 0 else "DECREASES_RISK",
-                value=float(vec[0, idx]),
-            )
-            for idx in ranked_indices
-        ]
-
-        lead = top_drivers[0]
-        summary = (
-            f"Risk tier {risk_tier} (PD {pd_score:.2f}, score {credit_score}). "
-            f"Primary driver: {lead.label} ({lead.direction.lower().replace('_', ' ')})."
+        is_anomaly = bool(self.anomaly_pipeline.predict(vec)[0] == -1)
+        anomaly_status: Literal["NORMAL", "ANOMALY_REVIEW"] = (
+            "ANOMALY_REVIEW" if is_anomaly else "NORMAL"
         )
-        if anomaly_flag:
-            summary += " Statistical outlier pattern flagged for lender review."
+        anomaly_score = float(self.anomaly_pipeline.decision_function(vec)[0])
+
+        drivers: list[RiskDriver] = []
+        for idx, feat_name in enumerate(MODEL_FEATURE_NAMES):
+            c_i = float(contribs[idx])
+            if abs(delta_logit) > 1e-12:
+                impact_pts = delta_score * (c_i / delta_logit)
+            else:
+                impact_pts = 0.0
+
+            increases_risk = c_i > 0.0
+            drivers.append(
+                RiskDriver(
+                    feature=feat_name,
+                    label=FEATURE_LABELS[feat_name],
+                    impact=round(c_i, 6),
+                    impactPoints=round(impact_pts, 2),
+                    direction="INCREASES_RISK" if increases_risk else "DECREASES_RISK",
+                    impactDirection="NEGATIVE" if increases_risk else "POSITIVE",
+                    value=round(float(vec[0, idx]), 4),
+                )
+            )
+
+        ranked_drivers = sorted(drivers, key=lambda d: abs(d.impact), reverse=True)
+        top_5 = ranked_drivers[:5]
+
+        lead = top_5[0]
+        second = top_5[1]
+        summary = (
+            f"Risk tier {risk_tier} (PD {pd_raw:.4f}, credit score {credit_score}). "
+            f"Primary drivers: {lead.label} ({lead.direction.lower().replace('_', ' ')}, {lead.impactPoints:+.1f} pts) "
+            f"and {second.label} ({second.direction.lower().replace('_', ' ')}, {second.impactPoints:+.1f} pts)."
+        )
+        if is_anomaly:
+            summary += " Statistical outlier pattern flagged for lender review (ANOMALY_REVIEW)."
 
         return PredictResponse(
-            pdScore=round(pd_score, 4),
+            pdScore=round(pd_raw, 4),
             creditScore=credit_score,
             riskTier=risk_tier,
-            anomalyFlag=anomaly_flag,
-            topDrivers=top_drivers,
+            anomalyFlag=is_anomaly,
+            anomalyStatus=anomaly_status,
+            anomalyScore=round(anomaly_score, 4),
+            modelVersion=str(self.metadata.get("modelVersion", MODEL_VERSION)),
+            intercept=round(intercept, 6),
+            logit=round(logit, 6),
+            baseCreditScore=round(base_score, 2),
+            topDrivers=top_5,
+            featureContributions=ranked_drivers,
             explanationSummary=summary,
         )
 
 
-model = FairCreditModel()
-app = FastAPI(title="MitraLoan Fair Credit ML Service", version="1.0.0")
+service = FairCreditService()
+app = FastAPI(
+    title="MitraLoan Fair Credit ML Service",
+    version=MODEL_VERSION,
+    description="Deterministic, non-protected LogisticRegression & IsolationForest scoring engine.",
+)
 
 
 @app.get("/health")
 def health() -> dict[str, object]:
-    return {"status": "ok", "service": "mitraloan-ml", "modelLoaded": True}
+    return {
+        "status": "ok",
+        "ok": True,
+        "service": "mitraloan-ml",
+        "modelLoaded": service.loaded,
+    }
 
 
 @app.get("/model-info")
-def model_info() -> dict[str, object]:
-    return {
-        "modelName": "MitraLoan-FairCredit-LR-IF",
-        "modelVersion": "1.0.0",
-        "protectedAttributesExcluded": ["age", "gender", "caste", "religion", "region"],
-        "featureNames": FEATURE_NAMES,
-    }
+def model_info() -> dict[str, Any]:
+    return service.model_info()
 
 
 @app.post("/predict", response_model=PredictResponse)
 def predict(payload: PredictRequest) -> PredictResponse:
-    return model.predict(payload)
+    return service.predict(payload)
